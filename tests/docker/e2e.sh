@@ -39,35 +39,41 @@ expect "выдана подписка https://127.0.0.1/…" test -n "$sub"
 expect "подписка отвечает через 443 и содержит vless" bash -c 'curl -sk "$0" | base64 -d 2>/dev/null | grep -q "^vless://"' "$sub"
 expect "чужой путь подписки – 404" bash -c '[[ $(curl -sk -o /dev/null -w "%{http_code}" "${0%/*}x/${0##*/}") == 404 ]]' "$sub"
 expect "чужой subId – не 200" bash -c '[[ $(curl -sk -o /dev/null -w "%{http_code}" "${0%/*}/nosuchid") != 200 ]]' "$sub"
-link=$(vpnctl user link alice --all | grep -m1 '^vless://' || true)
-expect "отдельная ссылка выдана" test -n "$link"
-expect "ссылка ведёт на 127.0.0.1:443" grep -q '@127.0.0.1:443?' <<<"$link"
-expect "в ссылке REALITY и ключ" bash -c '[[ $0 == *security=reality* && $0 == *pbk=* && $0 == *sni=www.microsoft.com* ]]' "$link"
-expect "в ссылке flow vision" grep -q 'flow=xtls-rprx-vision' <<<"$link"
+vpnctl user link alice --all >/tmp/links.out
+link=$(grep -m1 '^vless://.*type=tcp' /tmp/links.out || true)
+xlink=$(grep -m1 '^vless://.*type=xhttp' /tmp/links.out || true)
+hlink=$(grep -m1 '^hysteria2://' /tmp/links.out || true)
+expect "ссылка REALITY выдана" test -n "$link"
+expect "ссылка XHTTP выдана" test -n "$xlink"
+expect "ссылка Hysteria2 выдана" test -n "$hlink"
+expect "подписка содержит все три" bash -c 'curl -sk "$0" | base64 -d 2>/dev/null | grep -cE "^(vless|hysteria2)://" | grep -qx 3' "$sub"
+expect "REALITY ведёт на 127.0.0.1:443" grep -q '@127.0.0.1:443?' <<<"$link"
+expect "в REALITY ключ, SNI и flow vision" bash -c '[[ $0 == *security=reality* && $0 == *pbk=* && $0 == *sni=www.microsoft.com* && $0 == *flow=xtls-rprx-vision* ]]' "$link"
+expect "XHTTP: свой SNI, без flow" bash -c '[[ $0 == *sni=www.apple.com* && $0 != *flow=xtls* && $0 == *@127.0.0.1:443?* ]]' "$xlink"
+expect "Hysteria2: salamander и закреплённый сертификат" bash -c '[[ $0 == *obfs=salamander* && $0 == *pinSHA256=* && $0 == *@127.0.0.1:443?* ]]' "$hlink"
 expect "лимит 5 ГБ" test "$(field alice totalGB)" = 5368709120
 expect "2 устройства" test "$(field alice limitIp)" = 2
 expect "список показывает alice" bash -c 'vpnctl user list | grep -q "^alice"'
 expect "повтор add отклоняется" bash -c '! vpnctl user add alice 2>/dev/null'
 expect "плохое имя отклоняется" bash -c '! vpnctl user add "a;b" 2>/dev/null'
 
-step "Трафик через nginx:443 → REALITY"
-python3 - "$link" >/tmp/client.json <<'PY'
-import json, sys, urllib.parse as u
-p = u.urlparse(sys.argv[1]); q = dict(u.parse_qsl(p.query))
-print(json.dumps({
-  "log": {"loglevel": "warning"},
-  "inbounds": [{"listen": "127.0.0.1", "port": 10808, "protocol": "socks", "settings": {"udp": False}}],
-  "outbounds": [{"protocol": "vless", "settings": {"vnext": [{"address": p.hostname, "port": p.port,
-      "users": [{"id": p.username, "encryption": "none", "flow": q.get("flow", "")}]}]},
-    "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {
-      "serverName": q["sni"], "publicKey": q["pbk"], "shortId": q.get("sid", ""),
-      "fingerprint": q.get("fp", "chrome"), "spiderX": q.get("spx", "/")}}}]}))
-PY
-/opt/3x-ui/current/bin/xray-linux-* run -c /tmp/client.json >/tmp/client.log 2>&1 &
-client_pid=$!
+# через PORT – запрос через SOCKS на 127.0.0.1:PORT, печатает HTTP-код.
+via() { curl -s -m 20 -o /dev/null -w '%{http_code}' -x "socks5h://127.0.0.1:$1" https://www.google.com/generate_204 || true; }
+client() { # ссылка порт – поднимает клиента Xray, печатает pid
+  /src/tests/link2xray.py "$1" "$2" >"/tmp/client-$2.json"
+  /opt/3x-ui/current/bin/xray-linux-* run -c "/tmp/client-$2.json" >"/tmp/client-$2.log" 2>&1 &
+  echo $!
+}
+
+step "Трафик по всем трём протоколам"
+client_pid=$(client "$link" 10808)
+x_pid=$(client "$xlink" 10809)
+h_pid=$(client "$hlink" 10810)
 sleep 2
-code=$(curl -s -m 20 -o /dev/null -w '%{http_code}' -x socks5h://127.0.0.1:10808 https://www.google.com/generate_204 || true)
-expect "HTTPS через туннель (ответ $code)" test "$code" = 204
+code=$(via 10808); expect "REALITY: nginx:443 → Xray (ответ $code)" test "$code" = 204
+code=$(via 10809); expect "XHTTP: nginx:443 по второму SNI → Xray (ответ $code)" test "$code" = 204
+code=$(via 10810); expect "Hysteria2: UDP 443, salamander (ответ $code)" test "$code" = 204
+kill "$x_pid" "$h_pid" 2>/dev/null || true
 
 step "Изменение лимитов и выключение"
 id_before=$(field alice uuid)

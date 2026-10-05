@@ -2,7 +2,11 @@
 # install.sh – ставит панель 3X-UI закреплённой версии и vpnctl в /opt, поднимает
 # VLESS+REALITY на 127.0.0.1 и nginx на 443, который пропускает к нему трафик.
 #
-#   sudo ./install.sh [--ip ПУБЛИЧНЫЙ_IP] [--sni www.microsoft.com] [--no-acme] [--offline-dir КАТАЛОГ]
+#   sudo ./install.sh [--ip ПУБЛИЧНЫЙ_IP] [--sni www.microsoft.com] [--xhttp-sni www.apple.com]
+#                     [--no-acme] [--offline-dir КАТАЛОГ]
+#
+# Подключения: VLESS+REALITY (TCP) и VLESS+XHTTP+REALITY за nginx на 443 по разным SNI,
+# Hysteria2 с обфускацией salamander на UDP 443. Все три – в одной подписке.
 #   sudo ./install.sh --uninstall [--purge] [-y]
 #
 # --uninstall убирает службу, /opt/3x-ui, /opt/vpnkit и правило nginx, но оставляет
@@ -44,11 +48,12 @@ XUI_ENVS=(XUI_DB_FOLDER=$XUI_HOME XUI_BIN_FOLDER=$XUI_HOME/bin XUI_LOG_FOLDER=$X
 
 # ---------- параметры ----------
 
-ARG_IP="" ARG_SNI="www.microsoft.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
+ARG_IP="" ARG_SNI="www.microsoft.com" ARG_XHTTP_SNI="www.apple.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
 while [[ $# -gt 0 ]]; do
   case $1 in
     --ip) ARG_IP=${2-}; shift 2 ;;
     --sni) ARG_SNI=${2-}; shift 2 ;;
+    --xhttp-sni) ARG_XHTTP_SNI=${2-}; shift 2 ;;
     --offline-dir) ARG_OFFLINE=${2-}; shift 2 ;;
     --no-acme) NO_ACME=yes; shift ;;
     --uninstall) MODE=uninstall; shift ;;
@@ -59,6 +64,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ $ARG_SNI =~ ^[A-Za-z0-9.-]{1,253}$ ]] || die "--sni: доменное имя, например www.microsoft.com"
+[[ $ARG_XHTTP_SNI =~ ^[A-Za-z0-9.-]{1,253}$ ]] || die "--xhttp-sni: доменное имя, например www.apple.com"
+[[ $ARG_XHTTP_SNI != "$ARG_SNI" ]] || die "--xhttp-sni должен отличаться от --sni: nginx разводит подключения по SNI"
 
 [[ $EUID -eq 0 ]] || die "Запустите от root."
 command -v apt-get >/dev/null || die "Нужен Debian или Ubuntu (apt-get)."
@@ -251,6 +258,10 @@ REALITY_SNI=${REALITY_SNI:-$ARG_SNI}
 SUB_PORT=${SUB_PORT:-$(rand_port)}
 SUB_PATH=${SUB_PATH:-$(rand_alnum 20)}
 SITE_PORT=${SITE_PORT:-$(rand_port)}
+XHTTP_PORT=${XHTTP_PORT:-$(rand_port)}
+XHTTP_SNI=${XHTTP_SNI:-$ARG_XHTTP_SNI}
+XHTTP_PATH=${XHTTP_PATH:-$(rand_alnum 12)}
+HY2_OBFS=${HY2_OBFS:-$(rand_alnum 24)}
 NGINX_DEFAULT_OFF=${NGINX_DEFAULT_OFF:-no}
 if [[ -n $ARG_IP ]]; then
   PUBLIC_IP=$ARG_IP
@@ -271,6 +282,22 @@ xui_cli setting -port "$PANEL_PORT" -username "$PANEL_USER" -password "$PANEL_PA
 API_TOKEN=$(xui_cli setting -getApiToken -tokenName vpnkit | sed -n 's/^apiToken: //p')
 [[ -n $API_TOKEN ]] || die "x-ui не выдал токен API"
 write_env "$VPNKIT_ENV" "${VPNKIT_KEYS[@]}"
+
+# ---------- сертификат ----------
+
+# Сертификат: пока Let's Encrypt не выпустил свой, nginx работает на самоподписанном.
+install -d -m 700 "$VPNKIT_TLS"
+if [[ ! -s $VPNKIT_TLS/fullchain.pem ]]; then
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+    -subj "/CN=$PUBLIC_IP" -addext "subjectAltName=IP:$PUBLIC_IP" \
+    -keyout "$VPNKIT_TLS/privkey.pem" -out "$VPNKIT_TLS/fullchain.pem" 2>/dev/null
+  chmod 600 "$VPNKIT_TLS/privkey.pem"
+fi
+
+# Копия для Xray (Hysteria2): xui читает её, но не /etc/vpnkit.
+install -d -o root -g xui -m 750 "$XUI_HOME/tls"
+install -o root -g xui -m 640 "$VPNKIT_TLS/fullchain.pem" "$XUI_HOME/tls/fullchain.pem"
+install -o root -g xui -m 640 "$VPNKIT_TLS/privkey.pem" "$XUI_HOME/tls/privkey.pem"
 
 # ---------- служба x-ui ----------
 
@@ -299,6 +326,9 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+# Только право занять порт ниже 1024 (Hysteria2 на UDP 443), больше ничего.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 
 [Install]
 WantedBy=multi-user.target
@@ -312,7 +342,9 @@ start_xui() {
   else
     pkill -u xui -f "$OPT_XUI/current/x-ui" 2>/dev/null || true
     sleep 1
-    (cd "$XUI_HOME" && runuser -u xui -- env "${XUI_ENVS[@]}" setsid "$OPT_XUI/current/x-ui" \
+    # Как в юните: от xui и с одним CAP_NET_BIND_SERVICE.
+    (cd "$XUI_HOME" && setpriv --reuid=xui --regid=xui --init-groups --inh-caps=+net_bind_service \
+      --ambient-caps=+net_bind_service env "${XUI_ENVS[@]}" setsid "$OPT_XUI/current/x-ui" \
       >>"$XUI_LOG/stdout.log" 2>&1 </dev/null &)
   fi
   wait_port "$PANEL_PORT" 30 || die "Панель не поднялась на 127.0.0.1:$PANEL_PORT (лог: $XUI_LOG)"
@@ -362,16 +394,71 @@ else
   say "Создано подключение VLESS+REALITY #$INBOUND_ID (маскировка: $REALITY_SNI)"
 fi
 
-# ---------- TLS, сайт-приманка, nginx ----------
+# ---------- VLESS + XHTTP + REALITY ----------
 
-# Сертификат: пока Let's Encrypt не выпустил свой, nginx работает на самоподписанном.
-install -d -m 700 "$VPNKIT_TLS"
-if [[ ! -s $VPNKIT_TLS/fullchain.pem ]]; then
-  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
-    -subj "/CN=$PUBLIC_IP" -addext "subjectAltName=IP:$PUBLIC_IP" \
-    -keyout "$VPNKIT_TLS/privkey.pem" -out "$VPNKIT_TLS/fullchain.pem" 2>/dev/null
-  chmod 600 "$VPNKIT_TLS/privkey.pem"
+if [[ -n ${XHTTP_ID-} ]] && api GET "inbounds/get/$XHTTP_ID" >/dev/null 2>&1; then
+  say "Подключение XHTTP #$XHTTP_ID уже есть"
+else
+  keys=$(api GET server/getNewX25519Cert)
+  body=$(jq -nc --arg ip "$PUBLIC_IP" --arg sni "$XHTTP_SNI" --argjson port "$XHTTP_PORT" --arg path "/$XHTTP_PATH" \
+    --arg priv "$(jq -r '.privateKey' <<<"$keys")" --arg pub "$(jq -r '.publicKey' <<<"$keys")" --arg sid "$(openssl rand -hex 8)" '{
+    enable: true, remark: "vless-xhttp", listen: "127.0.0.1", port: $port, protocol: "vless",
+    expiryTime: 0, total: 0,
+    settings: {clients: [], decryption: "none", encryption: "none"},
+    streamSettings: {
+      network: "xhttp", security: "reality",
+      xhttpSettings: {path: $path, host: "", mode: "auto"},
+      sockopt: {acceptProxyProtocol: true},
+      externalProxy: [{forceTls: "same", dest: $ip, port: 443, remark: ""}],
+      realitySettings: {show: false, xver: 0, target: ($sni + ":443"), serverNames: [$sni],
+        privateKey: $priv, shortIds: [$sid],
+        settings: {publicKey: $pub, fingerprint: "chrome", spiderX: ""}}
+    },
+    sniffing: {enabled: true, destOverride: ["http", "tls", "quic"]}
+  }')
+  XHTTP_ID=$(api POST inbounds/add "$body" | jq -r '.id')
+  [[ $XHTTP_ID =~ ^[0-9]+$ ]] || die "Панель не вернула id подключения XHTTP"
+  write_env "$VPNKIT_ENV" "${VPNKIT_KEYS[@]}"
+  say "Создано подключение VLESS+XHTTP+REALITY #$XHTTP_ID (маскировка: $XHTTP_SNI)"
 fi
+
+# ---------- Hysteria2 на UDP 443 ----------
+
+if [[ -n ${HY2_ID-} ]] && api GET "inbounds/get/$HY2_ID" >/dev/null 2>&1; then
+  say "Подключение Hysteria2 #$HY2_ID уже есть"
+else
+  body=$(jq -nc --arg ip "$PUBLIC_IP" --arg obfs "$HY2_OBFS" --arg dir "$XUI_HOME/tls" '{
+    enable: true, remark: "hysteria2", listen: "", port: 443, protocol: "hysteria",
+    expiryTime: 0, total: 0,
+    settings: {version: 2, clients: []},
+    streamSettings: {
+      network: "hysteria", security: "tls",
+      hysteriaSettings: {version: 2, udpIdleTimeout: 60},
+      tlsSettings: {serverName: $ip, alpn: ["h3"],
+        certificates: [{certificateFile: ($dir + "/fullchain.pem"), keyFile: ($dir + "/privkey.pem")}],
+        settings: {fingerprint: "", pinnedPeerCertSha256: [], verifyPeerCertByName: ""}},
+      finalmask: {udp: [{type: "salamander", settings: {password: $obfs}}]},
+      externalProxy: [{dest: $ip, port: 443, remark: ""}]
+    },
+    sniffing: {enabled: true, destOverride: ["http", "tls", "quic"]}
+  }')
+  HY2_ID=$(api POST inbounds/add "$body" | jq -r '.id')
+  [[ $HY2_ID =~ ^[0-9]+$ ]] || die "Панель не вернула id подключения Hysteria2"
+  write_env "$VPNKIT_ENV" "${VPNKIT_KEYS[@]}"
+  say "Создано подключение Hysteria2 #$HY2_ID (UDP 443, обфускация salamander)"
+fi
+
+# Закрепить сертификат в ссылках Hysteria2 (для самоподписанного) и перезапустить Xray.
+/usr/local/sbin/vpnctl cert sync >/dev/null
+
+# Клиенты, заведённые до появления новых подключений, получают и их.
+for e in $(api GET clients/list | jq -r --argjson x "$XHTTP_ID" --argjson h "$HY2_ID" \
+    '(if type == "array" then . else .clients end)[] | select((.inboundIds | index($x)) == null or (.inboundIds | index($h)) == null) | .email'); do
+  api POST "clients/$e/attach" "$(jq -nc --argjson x "$XHTTP_ID" --argjson h "$HY2_ID" '{inboundIds: [$x, $h]}')" >/dev/null
+  say "Пользователь $e подключён к XHTTP и Hysteria2"
+done
+
+# ---------- TLS, сайт-приманка, nginx ----------
 
 # Приманка: обычная статическая страница вместо «Welcome to nginx».
 install -d -m 755 "$WWW" "$ACME_ROOT"
@@ -432,9 +519,11 @@ cat >"$NGINX_STREAM" <<NGX
 stream {
   map \$ssl_preread_server_name \$vpnkit_backend {
     $REALITY_SNI vpnkit_reality;
+    $XHTTP_SNI vpnkit_xhttp;
     default vpnkit_site;
   }
   upstream vpnkit_reality { server 127.0.0.1:$XRAY_PORT; }
+  upstream vpnkit_xhttp { server 127.0.0.1:$XHTTP_PORT; }
   upstream vpnkit_site { server 127.0.0.1:$SITE_PORT; }
   server {
     listen 443;
@@ -457,11 +546,15 @@ fi
 wait_port 443 10 || die "nginx не слушает 443"
 
 if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
-  ufw allow 443/tcp >/dev/null && ufw allow 80/tcp >/dev/null && say "ufw: открыты 80 и 443/tcp"
+  ufw allow 443/tcp >/dev/null && ufw allow 443/udp >/dev/null && ufw allow 80/tcp >/dev/null &&
+    say "ufw: открыты 80/tcp и 443/tcp+udp"
 fi
 
 # Xray панель запускает после себя – дожидаемся, чтобы установщик не рапортовал раньше времени.
 wait_port "$XRAY_PORT" 30 || die "Xray не поднялся на 127.0.0.1:$XRAY_PORT (лог: $XUI_LOG)"
+wait_port "$XHTTP_PORT" 30 || die "Xray не поднял XHTTP на 127.0.0.1:$XHTTP_PORT (лог: $XUI_LOG)"
+for _ in $(seq 30); do ss -Hlun "sport = :443" | grep -q . && break; sleep 1; done
+ss -Hlun "sport = :443" | grep -q . || die "Hysteria2 не слушает UDP 443 (лог: $XUI_LOG)"
 
 # ---------- сертификат и его продление ----------
 

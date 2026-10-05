@@ -5,7 +5,7 @@
 #   vpnctl user list | link имя [--all] | limit имя [--gb N] [--days N] [--devices N]
 #   vpnctl user off имя | on имя | del имя [-y]
 #   vpnctl check
-#   vpnctl cert [renew [--now]]
+#   vpnctl cert [renew [--now] | sync]
 #   vpnctl backup [--recipient age1...]
 #   vpnctl version
 #
@@ -45,6 +45,9 @@ human() {
   awk -v b="$1" 'BEGIN { split("Б КБ МБ ГБ ТБ", u, " "); i = 1; while (b >= 1024 && i < 5) { b /= 1024; i++ }
     printf (i == 1 ? "%d %s" : "%.1f %s"), b, u[i] }'
 }
+
+# Все подключения vpnkit: REALITY, XHTTP, Hysteria2 (последние два – после этапа 3).
+inbound_ids() { printf '%s\n' "$INBOUND_ID" ${XHTTP_ID:+"$XHTTP_ID"} ${HY2_ID:+"$HY2_ID"} | jq -sc .; }
 
 clients() { api GET clients/list | jq -c 'if type == "array" then . else .clients end'; }
 client() { clients | jq -c --arg e "$1" 'map(select(.email == $e))[0] // empty'; }
@@ -101,9 +104,9 @@ cmd_add() {
   [[ -z $(client "$name") ]] || die "Пользователь $name уже есть: vpnctl user link $name"
   local body
   body=$(jq -nc --arg e "$name" --arg s "$(openssl rand -hex 12)" --arg f "$FLOW" \
-    --argjson t "${L_GB:-0}" --argjson x "${L_DAYS:-0}" --argjson l "${L_DEV:-0}" --argjson i "$INBOUND_ID" \
+    --argjson t "${L_GB:-0}" --argjson x "${L_DAYS:-0}" --argjson l "${L_DEV:-0}" --argjson i "$(inbound_ids)" \
     '{client: {email: $e, subId: $s, flow: $f, totalGB: $t, expiryTime: $x, limitIp: $l, enable: true},
-      inboundIds: [$i]}')
+      inboundIds: $i}')
   api POST clients/add "$body" >/dev/null
   say "Пользователь $name добавлен"
   show_link "$name"
@@ -206,8 +209,26 @@ cmd_cert() {
         install -d -m 700 "$VPNKIT_LEGO"
         "$LEGO" "${args[@]}"
       elif ! openssl x509 -in "$VPNKIT_TLS/fullchain.pem" -noout -checkend $((7 * 86400)) >/dev/null 2>&1; then
-        self_signed && reload_nginx && say "Самоподписанный сертификат перевыпущен"
+        self_signed && reload_nginx && cmd_cert sync && say "Самоподписанный сертификат перевыпущен"
       fi ;;
+    sync)
+      # Копия сертификата для Xray (Hysteria2) и закрепление в ссылках: самоподписанный
+      # клиент проверяет по SHA256, доверенный – обычной цепочкой (хэш меняется при
+      # каждом продлении, закреплять его нельзя). Затем Xray перечитывает сертификат.
+      install -d -o root -g xui -m 750 /var/lib/x-ui/tls
+      install -o root -g xui -m 640 "$VPNKIT_TLS/fullchain.pem" /var/lib/x-ui/tls/fullchain.pem
+      install -o root -g xui -m 640 "$VPNKIT_TLS/privkey.pem" /var/lib/x-ui/tls/privkey.pem
+      if [[ -n ${HY2_ID-} ]]; then
+        local pin="[]" inb
+        cert_trusted || pin=$(jq -nc --arg h "$(openssl x509 -in "$VPNKIT_TLS/fullchain.pem" -outform der | sha256sum | cut -d' ' -f1)" '[$h]')
+        inb=$(api GET "inbounds/get/$HY2_ID")
+        inb=$(jq -c --argjson pin "$pin" '.streamSettings |= (if type == "string"
+            then (fromjson | .tlsSettings.settings.pinnedPeerCertSha256 = $pin | tojson)
+            else (.tlsSettings.settings.pinnedPeerCertSha256 = $pin) end)' <<<"$inb")
+        api POST "inbounds/update/$HY2_ID" "$inb" >/dev/null
+      fi
+      api POST server/restartXrayService >/dev/null
+      say "Сертификат передан Xray" ;;
     deploy)
       # Вызывается lego после выпуска или продления.
       install -m 644 "$VPNKIT_LEGO/certificates/vpnkit.crt" "$VPNKIT_TLS/fullchain.pem.new"
@@ -215,8 +236,9 @@ cmd_cert() {
       mv -f "$VPNKIT_TLS/privkey.pem.new" "$VPNKIT_TLS/privkey.pem"
       mv -f "$VPNKIT_TLS/fullchain.pem.new" "$VPNKIT_TLS/fullchain.pem"
       reload_nginx
+      cmd_cert sync
       say "Сертификат Let's Encrypt установлен" ;;
-    *) die "vpnctl cert [renew [--now] | deploy]" ;;
+    *) die "vpnctl cert [renew [--now] | sync | deploy]" ;;
   esac
 }
 
@@ -251,6 +273,16 @@ cmd_check() {
   elif grep -qv '^127\.0\.0\.1:' <<<"$addrs"; then bad "панель слушает наружу: $(tr '\n' ' ' <<<"$addrs")"
   else ok "панель слушает только 127.0.0.1:$PANEL_PORT"; fi
 
+  if [[ -n ${XHTTP_PORT-} ]]; then
+    addrs=$(listen_addrs "$XHTTP_PORT")
+    if [[ -z $addrs ]]; then bad "XHTTP не слушает порт $XHTTP_PORT"
+    elif grep -qv '^127\.0\.0\.1:' <<<"$addrs"; then bad "XHTTP слушает наружу: $(tr '\n' ' ' <<<"$addrs")"
+    else ok "XHTTP слушает только 127.0.0.1:$XHTTP_PORT"; fi
+  fi
+  if [[ -n ${HY2_ID-} ]]; then
+    if ss -Hlun "sport = :443" | grep -q .; then ok "Hysteria2 слушает UDP 443"; else bad "Hysteria2 не слушает UDP 443"; fi
+  fi
+
   addrs=$(listen_addrs "$XRAY_PORT")
   if [[ -z $addrs ]]; then bad "Xray не слушает порт $XRAY_PORT"
   elif grep -qv '^127\.0\.0\.1:' <<<"$addrs"; then bad "Xray слушает наружу: $(tr '\n' ' ' <<<"$addrs")"
@@ -260,8 +292,8 @@ cmd_check() {
   # не-loopback адресе это утечка (так однажды открылась подписка 3X-UI на 2096).
   local extra
   extra=$(ss -Hltunp | awk '$5 !~ /^(127\.0\.0\.1|\[::1\]):/ && $0 !~ /"sshd/ {
-      n = split($5, a, ":"); p = a[n]; if (p != 80 && p != 443) print $1 " " $5 " " $7 }' | sort -u)
-  if [[ -z $extra ]]; then ok "наружу слушают только 80, 443 и SSH"
+      n = split($5, a, ":"); p = a[n]; if (!(p == 443 || ($1 == "tcp" && p == 80))) print $1 " " $5 " " $7 }' | sort -u)
+  if [[ -z $extra ]]; then ok "наружу слушают только 80/tcp, 443/tcp+udp и SSH"
   else bad "лишние внешние порты: $(tr '\n' ';' <<<"$extra")"; fi
 
   if nginx -t -q 2>/dev/null; then ok "конфиг nginx корректен"; else bad "nginx -t не проходит"; fi
@@ -304,12 +336,24 @@ cmd_check() {
   fi
   rm -f "$body"
 
-  if echo | timeout 8 openssl s_client -connect "$REALITY_SNI:443" -servername "$REALITY_SNI" \
-       -tls1_3 -alpn h2 2>/dev/null | grep -q 'ALPN protocol: h2'; then
-    ok "сайт маскировки $REALITY_SNI отвечает по TLS 1.3 и HTTP/2"
-  else
-    bad "сайт маскировки $REALITY_SNI не отвечает по TLS 1.3 + h2 – смените --sni"
-  fi
+  # Сайт маскировки внешний: одна неудачная попытка – ещё не проблема, три – проблема.
+  tls13_h2() {
+    local i
+    for i in 1 2 3; do
+      echo | timeout 8 openssl s_client -connect "$1:443" -servername "$1" -tls1_3 -alpn h2 2>/dev/null |
+        grep -q 'ALPN protocol: h2' && return 0
+      sleep 2
+    done
+    return 1
+  }
+  local sni
+  for sni in "$REALITY_SNI" ${XHTTP_SNI:+"$XHTTP_SNI"}; do
+    if tls13_h2 "$sni"; then
+      ok "сайт маскировки $sni отвечает по TLS 1.3 и HTTP/2"
+    else
+      bad "сайт маскировки $sni не отвечает по TLS 1.3 + h2 – смените его (--sni / --xhttp-sni)"
+    fi
+  done
 
   if command -v timedatectl >/dev/null && [[ $(timedatectl show -p NTPSynchronized --value 2>/dev/null) == yes ]]; then
     ok "время синхронизировано"
