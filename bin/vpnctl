@@ -187,6 +187,14 @@ cmd_check() {
   elif grep -qv '^127\.0\.0\.1:' <<<"$addrs"; then bad "Xray слушает наружу: $(tr '\n' ' ' <<<"$addrs")"
   else ok "Xray слушает только 127.0.0.1:$XRAY_PORT"; fi
 
+  # Наружу должны слушать только nginx (80, 443) и sshd – любой другой порт на
+  # не-loopback адресе это утечка (так однажды открылась подписка 3X-UI на 2096).
+  local extra
+  extra=$(ss -Hltunp | awk '$5 !~ /^(127\.0\.0\.1|\[::1\]):/ && $0 !~ /"sshd/ {
+      n = split($5, a, ":"); p = a[n]; if (p != 80 && p != 443) print $1 " " $5 " " $7 }' | sort -u)
+  if [[ -z $extra ]]; then ok "наружу слушают только 80, 443 и SSH"
+  else bad "лишние внешние порты: $(tr '\n' ';' <<<"$extra")"; fi
+
   if nginx -t -q 2>/dev/null; then ok "конфиг nginx корректен"; else bad "nginx -t не проходит"; fi
   if [[ -n $(listen_addrs 443) ]]; then ok "порт 443 слушается"; else bad "порт 443 никто не слушает"; fi
 

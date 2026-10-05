@@ -4,6 +4,7 @@
 set -Eeuo pipefail
 
 PASS=0
+inst() { /src/install.sh ${VPNKIT_TARBALL:+--tarball "$VPNKIT_TARBALL"} "$@"; }
 step() { printf '\n\033[1m--- %s\033[0m\n' "$*"; }
 pass() { printf '\033[32mPASS\033[0m %s\n' "$*"; PASS=$((PASS + 1)); }
 fail() { printf '\033[31mFAIL\033[0m %s\n' "$*"; exit 1; }
@@ -18,12 +19,13 @@ api_list() { # сырой список клиентов через vpnctl-биб
 field() { api_list | jq -r --arg e "$1" "map(select(.email == \$e))[0].$2"; }
 
 step "Установка"
-/src/install.sh --ip 127.0.0.1 --sni www.microsoft.com
+inst --ip 127.0.0.1 --sni www.microsoft.com
 expect "vpnctl в PATH" command -v vpnctl
 expect "3X-UI в /opt" test -x /opt/3x-ui/current/x-ui
 expect "панель работает от xui" pgrep -u xui -f '^/opt/3x-ui/current/x-ui'
 expect "ни панель, ни Xray не работают от root" bash -c '! pgrep -u root -f "^(/opt/3x-ui/|/var/lib/x-ui/bin/)"'
 expect "vpnkit.env: 600 root" bash -c '[[ $(stat -c "%a %U" /etc/vpnkit/vpnkit.env) == "600 root" ]]'
+expect "подписка 3X-UI не слушает наружу" bash -c '! ss -Hltn | awk "{print \$4}" | grep -Eq "^(\*|0\.0\.0\.0|\[::\]):2096$"'
 
 step "Пользователь"
 vpnctl user add alice --gb 5 --days 30 --devices 2 | tee /tmp/add.out
@@ -93,8 +95,8 @@ expect "alice удалена" test "$(field alice email)" = null
 
 step "Повторная установка"
 inb=$(grep '^INBOUND_ID=' /etc/vpnkit/vpnkit.env)
-/src/install.sh --ip 127.0.0.1 >/dev/null
+inst --ip 127.0.0.1 >/dev/null
 expect "подключение не задвоилось" test "$(grep '^INBOUND_ID=' /etc/vpnkit/vpnkit.env)" = "$inb"
-expect "check после повтора" bash -c 'vpnctl check >/dev/null'
+expect "check после повтора" bash -c 'vpnctl check >/tmp/check.out 2>&1 || { grep -E "✗|Проблем" /tmp/check.out; false; }'
 
 printf '\n\033[32m\033[1mВсе проверки пройдены: %d\033[0m\n' "$PASS"

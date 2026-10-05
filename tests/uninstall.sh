@@ -5,6 +5,7 @@
 set -Eeuo pipefail
 
 PASS=0
+inst() { /src/install.sh ${VPNKIT_TARBALL:+--tarball "$VPNKIT_TARBALL"} "$@"; }
 step() { printf '\n\033[1m--- %s\033[0m\n' "$*"; }
 pass() { printf '\033[32mPASS\033[0m %s\n' "$*"; PASS=$((PASS + 1)); }
 fail() { printf '\033[31mFAIL\033[0m %s\n' "$*"; exit 1; }
@@ -22,7 +23,7 @@ expect "ничего не удалено" test -x /opt/3x-ui/current/x-ui
 step "--uninstall: код удалён, данные оставлены"
 vpnctl user add dave >/dev/null
 dave=$(uuid_of dave)
-/src/install.sh --uninstall -y
+inst --uninstall -y
 expect "нет /opt/3x-ui" test ! -e /opt/3x-ui
 expect "нет /opt/vpnkit" test ! -e /opt/vpnkit
 expect "нет vpnctl" test ! -e /usr/local/sbin/vpnctl
@@ -39,12 +40,12 @@ if has_systemd; then
 fi
 
 step "Повторная установка подхватывает данные"
-/src/install.sh --ip 127.0.0.1 >/dev/null
+inst --ip 127.0.0.1 >/dev/null
 expect "dave вернулся с тем же UUID – ссылка жива" test "$(uuid_of dave)" = "$dave"
-expect "check после возврата" bash -c 'vpnctl check >/dev/null'
+expect "check после возврата" bash -c 'vpnctl check >/tmp/check.out 2>&1 || { grep -E "✗|Проблем" /tmp/check.out; false; }'
 
 step "--uninstall --purge: стирается всё"
-/src/install.sh --uninstall --purge -y
+inst --uninstall --purge -y
 expect "нет /var/lib/x-ui" test ! -e /var/lib/x-ui
 expect "нет /etc/vpnkit" test ! -e /etc/vpnkit
 expect "нет /var/log/x-ui" test ! -e /var/log/x-ui
@@ -53,8 +54,8 @@ expect "нет /opt/3x-ui" test ! -e /opt/3x-ui
 expect "нет кэша архива" test ! -e /var/cache/vpnkit
 
 step "Установка начисто после purge"
-/src/install.sh --ip 127.0.0.1 >/dev/null
-expect "check после чистой установки" bash -c 'vpnctl check >/dev/null'
+inst --ip 127.0.0.1 >/dev/null
+expect "check после чистой установки" bash -c 'vpnctl check >/tmp/check.out 2>&1 || { grep -E "✗|Проблем" /tmp/check.out; false; }'
 expect "клиентов нет" test "$(vpnctl user list | tail -n +2 | wc -l)" = 0
 expect "dave не вернулся" test "$(uuid_of dave)" = null
 

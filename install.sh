@@ -274,6 +274,15 @@ start_xui() {
 say "Запускаю панель от пользователя xui на 127.0.0.1:$PANEL_PORT"
 start_xui
 
+# Встроенная подписка 3X-UI по умолчанию слушает все интерфейсы (порт 2096) –
+# закрываем её на loopback, наружу она пойдёт только через nginx.
+all=$(api POST setting/all)
+if [[ $(jq -r '.subListen // ""' <<<"$all") != 127.0.0.1 ]]; then
+  api POST setting/update "$(jq -c '.subListen = "127.0.0.1"' <<<"$all")" >/dev/null
+  say "Подписка 3X-UI переведена на 127.0.0.1"
+  start_xui
+fi
+
 # ---------- подключение VLESS + REALITY ----------
 
 if [[ -n ${INBOUND_ID-} ]] && api GET "inbounds/get/$INBOUND_ID" >/dev/null 2>&1; then
