@@ -19,6 +19,7 @@ if [[ $phase == main ]]; then
   expect "x-ui enabled" systemctl is-enabled -q x-ui
   expect "nginx active" systemctl is-active -q nginx
   expect "nginx enabled" systemctl is-enabled -q nginx
+  expect "таймер сертификата активен" systemctl is-active -q vpnkit-cert.timer
   expect "User=xui" test "$(prop User)" = xui
   expect "NoNewPrivileges" test "$(prop NoNewPrivileges)" = yes
   expect "ProtectSystem=strict" test "$(prop ProtectSystem)" = strict

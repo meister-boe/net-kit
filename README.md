@@ -10,7 +10,7 @@
 
 ```bash
 git clone <ваш репозиторий> vpnkit && cd vpnkit
-./install.sh --ip 203.0.113.10 [--sni www.microsoft.com]
+./install.sh --ip 203.0.113.10 [--sni www.microsoft.com] [--no-acme]
 ```
 
 | Что | Где |
@@ -19,10 +19,22 @@ git clone <ваш репозиторий> vpnkit && cd vpnkit
 | vpnctl | `/opt/vpnkit/`, ссылка `/usr/local/sbin/vpnctl` |
 | База и рабочие файлы панели | `/var/lib/x-ui/` (пользователь `xui`) |
 | Порт, путь, логин, токен API | `/etc/vpnkit/vpnkit.env` (root, 600) |
-| nginx: 443 → REALITY | `/etc/nginx/vpnkit-stream.conf` |
+| nginx: 443 по SNI → REALITY или сайт | `/etc/nginx/vpnkit-stream.conf` |
+| Сайт-приманка и подписка (80 и 443) | `/etc/nginx/conf.d/vpnkit.conf`, `/var/www/vpnkit/` |
+| ACME-клиент lego, версия из `versions.env` | `/opt/lego/<версия>/` |
+| Сертификат на IP | `/etc/vpnkit/tls/` (root, 700) |
 
 Схема: клиент → `IP:443` (nginx stream, читает SNI, TLS не снимает, передаёт адрес
 клиента через proxy_protocol) → Xray VLESS+REALITY на `127.0.0.1` → интернет.
+Запросы к 443 без SNI REALITY (по IP, сканеры, браузер) и к 80 получают обычный
+сайт-приманку. Подписка – `https://IP/<секретный путь>/<subId>` через тот же nginx,
+сама подписка 3X-UI слушает только `127.0.0.1`.
+
+Сертификат на IP выпускает Let's Encrypt (профиль `shortlived`, ~6 дней) через lego;
+таймер `vpnkit-cert` каждые 6 часов вызывает `vpnctl cert renew`, и lego продлевает
+сертификат, когда пора. Таймер ничего не скачивает и не обновляет. С `--no-acme`
+или на частном IP сертификат самоподписанный – тогда часть приложений не примет
+подписку, и пригодятся отдельные ссылки `vpnctl user link имя --all`.
 Панель слушает только `127.0.0.1`, вход через SSH-туннель — команду печатает установщик.
 
 ## Удаление
@@ -39,13 +51,14 @@ git clone <ваш репозиторий> vpnkit && cd vpnkit
 ## Пользователи
 
 ```bash
-vpnctl user add alice --gb 50 --days 30 --devices 3   # ссылка vless:// и QR
+vpnctl user add alice --gb 50 --days 30 --devices 3   # подписка одной ссылкой и QR
 vpnctl user list
-vpnctl user link alice
+vpnctl user link alice [--all]                        # --all – ещё и ссылки vless://
 vpnctl user limit alice --gb 100 --days 0             # 0 – без ограничения
 vpnctl user off alice / vpnctl user on alice
 vpnctl user del alice
-vpnctl check                                          # службы, порты, права, маскировка
+vpnctl check                                          # службы, порты, права, сертификат, маскировка
+vpnctl cert [renew --now]                             # статус или продление сертификата
 vpnctl backup --recipient age1...                     # копия, зашифрованная age
 ```
 

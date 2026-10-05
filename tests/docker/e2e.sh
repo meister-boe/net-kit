@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 
 PASS=0
-inst() { /src/install.sh ${VPNKIT_TARBALL:+--tarball "$VPNKIT_TARBALL"} "$@"; }
+inst() { /src/install.sh ${VPNKIT_OFFLINE:+--offline-dir "$VPNKIT_OFFLINE"} "$@"; }
 step() { printf '\n\033[1m--- %s\033[0m\n' "$*"; }
 pass() { printf '\033[32mPASS\033[0m %s\n' "$*"; PASS=$((PASS + 1)); }
 fail() { printf '\033[31mFAIL\033[0m %s\n' "$*"; exit 1; }
@@ -25,12 +25,22 @@ expect "3X-UI в /opt" test -x /opt/3x-ui/current/x-ui
 expect "панель работает от xui" pgrep -u xui -f '^/opt/3x-ui/current/x-ui'
 expect "ни панель, ни Xray не работают от root" bash -c '! pgrep -u root -f "^(/opt/3x-ui/|/var/lib/x-ui/bin/)"'
 expect "vpnkit.env: 600 root" bash -c '[[ $(stat -c "%a %U" /etc/vpnkit/vpnkit.env) == "600 root" ]]'
-expect "подписка 3X-UI не слушает наружу" bash -c '! ss -Hltn | awk "{print \$4}" | grep -Eq "^(\*|0\.0\.0\.0|\[::\]):2096$"'
+expect "подписка 3X-UI слушает только loopback" bash -c '! ss -Hltn | awk "{print \$4}" | grep -Eq "^(\*|0\.0\.0\.0|\[::\]):"$(sed -n "s/^SUB_PORT=//p" /etc/vpnkit/vpnkit.env)"$"'
+expect "lego в /opt" test -x /opt/lego/current/lego
+expect "порт 80 – приманка, не страница nginx" bash -c 'b=$(curl -s http://127.0.0.1/); [[ $b == *"Coming soon"* && $b != *nginx* ]]'
+expect "443 по IP – приманка" bash -c 'curl -sk https://127.0.0.1/ | grep -q "Coming soon"'
+expect "сертификат самоподписанный на IP (частный адрес)" bash -c 'vpnctl cert | grep -q "issuer=CN *= *127.0.0.1"'
+expect "cert renew без ACME ничего не ломает" vpnctl cert renew
 
 step "Пользователь"
 vpnctl user add alice --gb 5 --days 30 --devices 2 | tee /tmp/add.out
-link=$(grep -m1 '^vless://' /tmp/add.out || true)
-expect "ссылка выдана" test -n "$link"
+sub=$(grep -m1 '^https://127.0.0.1/' /tmp/add.out || true)
+expect "выдана подписка https://127.0.0.1/…" test -n "$sub"
+expect "подписка отвечает через 443 и содержит vless" bash -c 'curl -sk "$0" | base64 -d 2>/dev/null | grep -q "^vless://"' "$sub"
+expect "чужой путь подписки – 404" bash -c '[[ $(curl -sk -o /dev/null -w "%{http_code}" "${0%/*}x/${0##*/}") == 404 ]]' "$sub"
+expect "чужой subId – не 200" bash -c '[[ $(curl -sk -o /dev/null -w "%{http_code}" "${0%/*}/nosuchid") != 200 ]]' "$sub"
+link=$(vpnctl user link alice --all | grep -m1 '^vless://' || true)
+expect "отдельная ссылка выдана" test -n "$link"
 expect "ссылка ведёт на 127.0.0.1:443" grep -q '@127.0.0.1:443?' <<<"$link"
 expect "в ссылке REALITY и ключ" bash -c '[[ $0 == *security=reality* && $0 == *pbk=* && $0 == *sni=www.microsoft.com* ]]' "$link"
 expect "в ссылке flow vision" grep -q 'flow=xtls-rprx-vision' <<<"$link"

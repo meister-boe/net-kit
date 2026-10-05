@@ -11,7 +11,7 @@ NAME=vpnkit-systemd-$$
 cleanup() { [[ ${KEEP:-0} == 1 ]] && { echo "Контейнер оставлен: $NAME"; return; }; docker rm -f "$NAME" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
-TARBALL=$("$ROOT/tests/fetch-xui.sh")
+"$ROOT/tests/fetch-deps.sh"
 docker build -q -t "$IMAGE" -f "$ROOT/tests/systemd/Dockerfile" "$ROOT" >/dev/null
 
 # systemd в контейнере нужны свой cgroup-namespace, tmpfs для /run и права на
@@ -30,10 +30,10 @@ boot() {
   echo "systemd не загрузился: $state" >&2; return 1
 }
 boot
-docker exec -e VPNKIT_TARBALL="/cache/$TARBALL" "$NAME" /src/tests/docker/e2e.sh
-docker exec -e VPNKIT_TARBALL="/cache/$TARBALL" "$NAME" /src/tests/systemd/checks.sh main
+docker exec -e VPNKIT_OFFLINE=/cache "$NAME" /src/tests/docker/e2e.sh
+docker exec -e VPNKIT_OFFLINE=/cache "$NAME" /src/tests/systemd/checks.sh main
 docker restart "$NAME" >/dev/null
 boot
-docker exec -e VPNKIT_TARBALL="/cache/$TARBALL" "$NAME" /src/tests/systemd/checks.sh reboot
-docker exec -e VPNKIT_TARBALL="/cache/$TARBALL" "$NAME" /src/tests/uninstall.sh
+docker exec -e VPNKIT_OFFLINE=/cache "$NAME" /src/tests/systemd/checks.sh reboot
+docker exec -e VPNKIT_OFFLINE=/cache "$NAME" /src/tests/uninstall.sh
 printf '\n\033[32m\033[1mТест с systemd пройден.\033[0m\n'

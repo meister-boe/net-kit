@@ -2,7 +2,7 @@
 # install.sh – ставит панель 3X-UI закреплённой версии и vpnctl в /opt, поднимает
 # VLESS+REALITY на 127.0.0.1 и nginx на 443, который пропускает к нему трафик.
 #
-#   sudo ./install.sh [--ip ПУБЛИЧНЫЙ_IP] [--sni www.microsoft.com] [--tarball ФАЙЛ]
+#   sudo ./install.sh [--ip ПУБЛИЧНЫЙ_IP] [--sni www.microsoft.com] [--no-acme] [--offline-dir КАТАЛОГ]
 #   sudo ./install.sh --uninstall [--purge] [-y]
 #
 # --uninstall убирает службу, /opt/3x-ui, /opt/vpnkit и правило nginx, но оставляет
@@ -14,6 +14,9 @@
 #   /opt/vpnkit/           vpnctl и его библиотека
 #   /var/lib/x-ui/         база и рабочие файлы панели (пользователь xui)
 #   /etc/vpnkit/vpnkit.env порт, путь, логин, токен API панели (root, 600)
+#   /etc/vpnkit/tls/       сертификат на IP: Let's Encrypt (lego) или самоподписанный
+#   /opt/lego/<версия>/    ACME-клиент lego (root, только чтение)
+#   /var/www/vpnkit/       сайт-приманка на 80 и на 443 для запросов не к REALITY
 #
 # Чего установщик НЕ делает: не ставит таймеров и самообновлений, не ходит в сеть
 # кроме apt и скачивания архива 3X-UI (сумма сверяется с versions.env), не
@@ -32,16 +35,22 @@ XUI_HOME=/var/lib/x-ui
 XUI_LOG=/var/log/x-ui
 NGINX_STREAM=/etc/nginx/vpnkit-stream.conf
 CACHE=/var/cache/vpnkit
+OPT_LEGO=/opt/lego
+WWW=/var/www/vpnkit
+ACME_ROOT=/var/www/vpnkit-acme
+NGINX_SITE=/etc/nginx/conf.d/vpnkit.conf
+NGINX_DEFAULT=/etc/nginx/sites-enabled/default
 XUI_ENVS=(XUI_DB_FOLDER=$XUI_HOME XUI_BIN_FOLDER=$XUI_HOME/bin XUI_LOG_FOLDER=$XUI_LOG)
 
 # ---------- параметры ----------
 
-ARG_IP="" ARG_SNI="www.microsoft.com" ARG_TARBALL="" MODE=install PURGE=no YES=no
+ARG_IP="" ARG_SNI="www.microsoft.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
 while [[ $# -gt 0 ]]; do
   case $1 in
     --ip) ARG_IP=${2-}; shift 2 ;;
     --sni) ARG_SNI=${2-}; shift 2 ;;
-    --tarball) ARG_TARBALL=${2-}; shift 2 ;;
+    --offline-dir) ARG_OFFLINE=${2-}; shift 2 ;;
+    --no-acme) NO_ACME=yes; shift ;;
     --uninstall) MODE=uninstall; shift ;;
     --purge) PURGE=yes; shift ;;
     -y) YES=yes; shift ;;
@@ -59,9 +68,11 @@ case $(uname -m) in
   *) die "Архитектура $(uname -m) не поддерживается (нужна amd64 или arm64)." ;;
 esac
 
-read_env "$SRC/versions.env" XUI_VERSION XUI_URL_BASE "XUI_SHA256_$ARCH"
+read_env "$SRC/versions.env" XUI_VERSION XUI_URL_BASE "XUI_SHA256_$ARCH" LEGO_VERSION LEGO_URL_BASE "LEGO_SHA256_$ARCH"
 sha_var="XUI_SHA256_$ARCH"; XUI_SHA256=${!sha_var-}
-[[ $XUI_VERSION =~ ^v[0-9]+(\.[0-9]+)+$ && $XUI_SHA256 =~ ^[0-9a-f]{64}$ ]] || die "versions.env повреждён"
+sha_var="LEGO_SHA256_$ARCH"; LEGO_SHA256=${!sha_var-}
+[[ $XUI_VERSION =~ ^v[0-9]+(\.[0-9]+)+$ && $XUI_SHA256 =~ ^[0-9a-f]{64}$ ]] || die "versions.env повреждён (3X-UI)"
+[[ $LEGO_VERSION =~ ^v[0-9]+(\.[0-9]+)+$ && $LEGO_SHA256 =~ ^[0-9a-f]{64}$ ]] || die "versions.env повреждён (lego)"
 
 # Без systemd (контейнер для тестов) службы запускаются напрямую.
 has_systemd() { [[ -d /run/systemd/system ]]; }
@@ -79,11 +90,36 @@ wait_port() { # порт секунд
 }
 xui_cli() { runuser -u xui -- env "${XUI_ENVS[@]}" "$OPT_XUI/current/x-ui" "$@"; }
 
+# fetch_pinned ИМЯ URL SHA256 ФАЙЛ – кладёт в ФАЙЛ архив с заданной суммой. Порядок:
+# кэш /var/cache/vpnkit, --offline-dir, загрузка по https. Сумма сверяется всегда,
+# проверенный архив остаётся в кэше: повторная установка не зависит от сети.
+fetch_pinned() {
+  local name=$1 url=$2 sum=$3 out=$4 src=""
+  if [[ -f $CACHE/$name && $(sha256sum "$CACHE/$name" | cut -d' ' -f1) == "$sum" ]]; then
+    src=$CACHE/$name
+  elif [[ -n $ARG_OFFLINE && -f $ARG_OFFLINE/$name ]]; then
+    src=$ARG_OFFLINE/$name
+  fi
+  if [[ -n $src ]]; then
+    cp -- "$src" "$out"
+  else
+    say "Скачиваю $name"
+    curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -m 300 -o "$out" "$url"
+  fi
+  local got; got=$(sha256sum "$out" | cut -d' ' -f1)
+  [[ $got == "$sum" ]] || die "SHA256 $name: $got не совпал с versions.env – ничего не ставлю."
+  install -d -m 700 "$CACHE"
+  [[ $src == "$CACHE/$name" ]] || install -m 600 "$out" "$CACHE/$name"
+}
+
+# Частный или служебный адрес – Let's Encrypt его не проверит.
+private_ip() { [[ $1 =~ ^(10\.|127\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|169\.254\.) ]]; }
+
 # ---------- удаление ----------
 
 uninstall() {
-  local what="службу x-ui, /opt/3x-ui, /opt/vpnkit, vpnctl и правило nginx на 443"
-  [[ $PURGE == yes ]] && what+=", а также базу клиентов /var/lib/x-ui, /etc/vpnkit, логи и пользователя xui"
+  local what="службы x-ui и vpnkit-cert, /opt/3x-ui, /opt/lego, /opt/vpnkit, vpnctl, правила nginx и сайт-приманку"
+  [[ $PURGE == yes ]] && what+=", а также базу клиентов /var/lib/x-ui, /etc/vpnkit (ключи, сертификат), кэш, логи и пользователя xui"
   if [[ $YES != yes ]]; then
     [[ -t 0 ]] || die "Без терминала удаление только с -y"
     local ans=""
@@ -93,14 +129,16 @@ uninstall() {
     [[ $ans =~ ^[yYдД]$ ]] || { echo "Отменено."; exit 0; }
   fi
 
+  NGINX_DEFAULT_OFF=no
+  [[ -f $VPNKIT_ENV ]] && read_env "$VPNKIT_ENV" NGINX_DEFAULT_OFF
   if has_systemd; then
-    systemctl disable --now x-ui >/dev/null 2>&1 || true
+    systemctl disable --now x-ui vpnkit-cert.timer >/dev/null 2>&1 || true
   else
     pkill -u xui -f "^$OPT_XUI/" 2>/dev/null || true
     pkill -u xui -f "^$XUI_HOME/bin/" 2>/dev/null || true
     sleep 2
   fi
-  rm -f /etc/systemd/system/x-ui.service
+  rm -f /etc/systemd/system/x-ui.service /etc/systemd/system/vpnkit-cert.service /etc/systemd/system/vpnkit-cert.timer
   has_systemd && systemctl daemon-reload
 
   # nginx: убираем только своё – include и файл stream; остальной конфиг не трогаем.
@@ -109,7 +147,11 @@ uninstall() {
     grep -vxF "include $NGINX_STREAM;" /etc/nginx/nginx.conf >"$tmp"
     cat "$tmp" >/etc/nginx/nginx.conf; rm -f "$tmp"
   fi
-  rm -f "$NGINX_STREAM"
+  rm -f "$NGINX_STREAM" "$NGINX_SITE"
+  rm -rf -- "$WWW" "$ACME_ROOT"
+  if [[ $NGINX_DEFAULT_OFF == yes && -e /etc/nginx/sites-available/default && ! -e $NGINX_DEFAULT ]]; then
+    ln -s /etc/nginx/sites-available/default "$NGINX_DEFAULT"
+  fi
   if command -v nginx >/dev/null && nginx -t -q 2>/dev/null; then
     if has_systemd; then systemctl reload nginx 2>/dev/null || true
     elif pgrep -x nginx >/dev/null; then nginx -s reload; fi
@@ -121,7 +163,7 @@ uninstall() {
   port_free 443 || warn "443 всё ещё кто-то слушает: ss -ltnp 'sport = :443'"
 
   rm -f /usr/local/sbin/vpnctl
-  rm -rf -- "$OPT_KIT" "$OPT_XUI"
+  rm -rf -- "$OPT_KIT" "$OPT_XUI" "$OPT_LEGO"
 
   if [[ $PURGE == yes ]]; then
     rm -rf -- "$XUI_HOME" "$XUI_LOG" /etc/vpnkit "$CACHE"
@@ -151,25 +193,12 @@ install -d -o root -g root -m 700 /etc/vpnkit
 
 # ---------- 3X-UI в /opt ----------
 
+tmp=$(mktemp -d); trap 'rm -rf -- "$tmp"' EXIT
+
 dest="$OPT_XUI/$XUI_VERSION"
 if [[ ! -x $dest/x-ui ]]; then
-  tmp=$(mktemp -d); trap 'rm -rf -- "$tmp"' EXIT
-  cache="$CACHE/x-ui-$XUI_VERSION-linux-$ARCH.tar.gz"
-  if [[ -n $ARG_TARBALL ]]; then
-    cp -- "$ARG_TARBALL" "$tmp/x-ui.tar.gz"
-  elif [[ -f $cache ]] && [[ $(sha256sum "$cache" | cut -d' ' -f1) == "$XUI_SHA256" ]]; then
-    say "Беру 3X-UI $XUI_VERSION из кэша $CACHE"
-    cp -- "$cache" "$tmp/x-ui.tar.gz"
-  else
-    say "Скачиваю 3X-UI $XUI_VERSION ($ARCH)"
-    curl -fsSL --proto '=https' --tlsv1.2 -m 300 -o "$tmp/x-ui.tar.gz" \
-      "$XUI_URL_BASE/$XUI_VERSION/x-ui-linux-$ARCH.tar.gz"
-  fi
-  got=$(sha256sum "$tmp/x-ui.tar.gz" | cut -d' ' -f1)
-  [[ $got == "$XUI_SHA256" ]] || die "SHA256 архива $got не совпал с versions.env – ничего не ставлю."
-  # Проверенный архив сохраняем: повторная установка не зависит от сети и GitHub.
-  install -d -m 700 "$CACHE"
-  install -m 600 "$tmp/x-ui.tar.gz" "$cache"
+  fetch_pinned "x-ui-$XUI_VERSION-linux-$ARCH.tar.gz" "$XUI_URL_BASE/$XUI_VERSION/x-ui-linux-$ARCH.tar.gz" \
+    "$XUI_SHA256" "$tmp/x-ui.tar.gz"
   tar -xzf "$tmp/x-ui.tar.gz" -C "$tmp" --no-same-owner --no-same-permissions
   # -f, а не -x: на /tmp с noexec бит исполнения не проверить; права выставляются ниже.
   [[ -f $tmp/x-ui/x-ui && -f $tmp/x-ui/bin/xray-linux-$ARCH ]] || die "В архиве нет x-ui или xray"
@@ -181,6 +210,16 @@ if [[ ! -x $dest/x-ui ]]; then
 fi
 ln -sfn "$dest" "$OPT_XUI/current"
 say "3X-UI $XUI_VERSION: $dest"
+
+lego_dest="$OPT_LEGO/$LEGO_VERSION"
+if [[ ! -x $lego_dest/lego ]]; then
+  fetch_pinned "lego_${LEGO_VERSION}_linux_$ARCH.tar.gz" \
+    "$LEGO_URL_BASE/$LEGO_VERSION/lego_${LEGO_VERSION}_linux_$ARCH.tar.gz" "$LEGO_SHA256" "$tmp/lego.tar.gz"
+  tar -xzf "$tmp/lego.tar.gz" -C "$tmp" --no-same-owner --no-same-permissions lego
+  install -d -m 755 "$lego_dest"
+  install -m 755 -o root -g root "$tmp/lego" "$lego_dest/lego"
+fi
+ln -sfn "$lego_dest" "$OPT_LEGO/current"
 
 # Xray – ссылкой на бинарник в /opt (xui его не изменит), геобазы – копией: панель
 # умеет их обновлять и пишет рядом config.json.
@@ -209,6 +248,10 @@ PANEL_USER=${PANEL_USER:-$(rand_alnum 12)}
 PANEL_PASS=${PANEL_PASS:-$(rand_alnum 28)}
 XRAY_PORT=${XRAY_PORT:-$(rand_port)}
 REALITY_SNI=${REALITY_SNI:-$ARG_SNI}
+SUB_PORT=${SUB_PORT:-$(rand_port)}
+SUB_PATH=${SUB_PATH:-$(rand_alnum 20)}
+SITE_PORT=${SITE_PORT:-$(rand_port)}
+NGINX_DEFAULT_OFF=${NGINX_DEFAULT_OFF:-no}
 if [[ -n $ARG_IP ]]; then
   PUBLIC_IP=$ARG_IP
 elif [[ -z ${PUBLIC_IP-} ]]; then
@@ -217,6 +260,9 @@ elif [[ -z ${PUBLIC_IP-} ]]; then
   warn "Публичный IP определён по маршруту: ${PUBLIC_IP:-нет}. За NAT укажите его явно: --ip"
 fi
 [[ $PUBLIC_IP =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die "Нужен IPv4-адрес сервера: --ip 203.0.113.10"
+if [[ $NO_ACME == yes ]]; then ACME=no
+elif private_ip "$PUBLIC_IP"; then ACME=no; warn "$PUBLIC_IP – частный адрес: Let's Encrypt его не проверит, сертификат будет самоподписанным"
+else ACME=${ACME:-yes}; fi
 
 # Пароль на время вызова виден в ps – других способов передать его x-ui нет;
 # вызов однократный и идёт от root до запуска служб.
@@ -274,14 +320,18 @@ start_xui() {
 say "Запускаю панель от пользователя xui на 127.0.0.1:$PANEL_PORT"
 start_xui
 
-# Встроенная подписка 3X-UI по умолчанию слушает все интерфейсы (порт 2096) –
-# закрываем её на loopback, наружу она пойдёт только через nginx.
+# Встроенная подписка 3X-UI: только loopback (по умолчанию она слушает все
+# интерфейсы на 2096), свой порт и секретный путь; снаружи – через nginx по HTTPS.
 all=$(api POST setting/all)
-if [[ $(jq -r '.subListen // ""' <<<"$all") != 127.0.0.1 ]]; then
-  api POST setting/update "$(jq -c '.subListen = "127.0.0.1"' <<<"$all")" >/dev/null
-  say "Подписка 3X-UI переведена на 127.0.0.1"
+want=$(jq -c --argjson port "$SUB_PORT" --arg path "/$SUB_PATH/" --arg uri "https://$PUBLIC_IP/$SUB_PATH/" \
+  '.subEnable = true | .subListen = "127.0.0.1" | .subPort = $port | .subPath = $path | .subURI = $uri
+   | .subCertFile = "" | .subKeyFile = ""' <<<"$all")
+if [[ $(jq -S . <<<"$want") != $(jq -S . <<<"$all") ]]; then
+  api POST setting/update "$want" >/dev/null
+  say "Подписка 3X-UI: 127.0.0.1:$SUB_PORT, наружу https://$PUBLIC_IP/…"
   start_xui
 fi
+wait_port "$SUB_PORT" 30 || die "Подписка 3X-UI не поднялась на 127.0.0.1:$SUB_PORT"
 
 # ---------- подключение VLESS + REALITY ----------
 
@@ -312,24 +362,83 @@ else
   say "Создано подключение VLESS+REALITY #$INBOUND_ID (маскировка: $REALITY_SNI)"
 fi
 
-# ---------- nginx на 443 ----------
+# ---------- TLS, сайт-приманка, nginx ----------
 
-listen6=""
-[[ -e /proc/net/if_inet6 ]] && listen6="    listen [::]:443;"
+# Сертификат: пока Let's Encrypt не выпустил свой, nginx работает на самоподписанном.
+install -d -m 700 "$VPNKIT_TLS"
+if [[ ! -s $VPNKIT_TLS/fullchain.pem ]]; then
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+    -subj "/CN=$PUBLIC_IP" -addext "subjectAltName=IP:$PUBLIC_IP" \
+    -keyout "$VPNKIT_TLS/privkey.pem" -out "$VPNKIT_TLS/fullchain.pem" 2>/dev/null
+  chmod 600 "$VPNKIT_TLS/privkey.pem"
+fi
+
+# Приманка: обычная статическая страница вместо «Welcome to nginx».
+install -d -m 755 "$WWW" "$ACME_ROOT"
+install -m 644 "$SRC"/share/www/* "$WWW/"
+
+# Стандартный сайт Debian занимает 80 как default_server – отключаем, при удалении вернём.
+if [[ -L $NGINX_DEFAULT ]]; then rm -f "$NGINX_DEFAULT"; NGINX_DEFAULT_OFF=yes; fi
+write_env "$VPNKIT_ENV" "${VPNKIT_KEYS[@]}"
+
+listen80_6="" listen443_6=""
+if [[ -e /proc/net/if_inet6 ]]; then
+  listen80_6="    listen [::]:80 default_server;"
+  listen443_6="    listen [::]:443;"
+fi
+cat >"$NGINX_SITE" <<NGX
+# vpnkit: сайт-приманка и подписка. Сюда приходят порт 80 напрямую и порт 443
+# через stream, если SNI не от REALITY (запрос по IP, сканеры, браузер).
+
+server {
+    listen 80 default_server;
+$listen80_6
+    server_name _;
+    server_tokens off;
+    root $WWW;
+    location ^~ /.well-known/acme-challenge/ {
+        root $ACME_ROOT;
+        default_type text/plain;
+        try_files \$uri =404;
+    }
+    location / { try_files \$uri \$uri/ =404; }
+}
+
+server {
+    listen 127.0.0.1:$SITE_PORT ssl proxy_protocol;
+    http2 on;
+    server_name _;
+    server_tokens off;
+    ssl_certificate $VPNKIT_TLS/fullchain.pem;
+    ssl_certificate_key $VPNKIT_TLS/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    set_real_ip_from 127.0.0.1;
+    real_ip_header proxy_protocol;
+    root $WWW;
+    location /$SUB_PATH/ {
+        proxy_pass http://127.0.0.1:$SUB_PORT;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-For \$proxy_protocol_addr;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+    location / { try_files \$uri \$uri/ =404; }
+}
+NGX
+
 cat >"$NGINX_STREAM" <<NGX
-# vpnkit: 443 → REALITY на 127.0.0.1:$XRAY_PORT. TLS здесь не снимается (ssl_preread
-# только читает SNI); proxy_protocol передаёт Xray настоящий адрес клиента, иначе
-# лимит устройств видел бы у всех 127.0.0.1.
+# vpnkit: 443 разбирается по SNI без снятия TLS (ssl_preread). SNI REALITY – в Xray
+# на 127.0.0.1:$XRAY_PORT, всё остальное – на сайт-приманку с подпиской.
+# proxy_protocol передаёт настоящий адрес клиента (лимит устройств, журналы).
 stream {
   map \$ssl_preread_server_name \$vpnkit_backend {
-    default vpnkit_reality;
+    $REALITY_SNI vpnkit_reality;
+    default vpnkit_site;
   }
-  upstream vpnkit_reality {
-    server 127.0.0.1:$XRAY_PORT;
-  }
+  upstream vpnkit_reality { server 127.0.0.1:$XRAY_PORT; }
+  upstream vpnkit_site { server 127.0.0.1:$SITE_PORT; }
   server {
     listen 443;
-$listen6
+$listen443_6
     ssl_preread on;
     proxy_pass \$vpnkit_backend;
     proxy_protocol on;
@@ -348,18 +457,54 @@ fi
 wait_port 443 10 || die "nginx не слушает 443"
 
 if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
-  ufw allow 443/tcp >/dev/null && say "ufw: открыт 443/tcp"
+  ufw allow 443/tcp >/dev/null && ufw allow 80/tcp >/dev/null && say "ufw: открыты 80 и 443/tcp"
 fi
 
 # Xray панель запускает после себя – дожидаемся, чтобы установщик не рапортовал раньше времени.
 wait_port "$XRAY_PORT" 30 || die "Xray не поднялся на 127.0.0.1:$XRAY_PORT (лог: $XUI_LOG)"
+
+# ---------- сертификат и его продление ----------
+
+# Таймер только продлевает сертификат (lego обращается к Let's Encrypt) или
+# перевыпускает самоподписанный. Кода он не скачивает и ничего не обновляет.
+cat >/etc/systemd/system/vpnkit-cert.service <<UNIT
+[Unit]
+Description=vpnkit: продление сертификата на IP
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/vpnctl cert renew
+UNIT
+cat >/etc/systemd/system/vpnkit-cert.timer <<UNIT
+[Unit]
+Description=vpnkit: проверка сертификата каждые 6 часов
+
+[Timer]
+OnCalendar=*-*-* 00/6:00:00
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+if has_systemd; then
+  systemctl daemon-reload
+  systemctl enable -q --now vpnkit-cert.timer
+fi
+if [[ $ACME == yes ]]; then
+  say "Запрашиваю сертификат Let's Encrypt на $PUBLIC_IP (профиль shortlived, ~6 дней)"
+  /usr/local/sbin/vpnctl cert renew --now || warn "Let's Encrypt не выдал сертификат – пока самоподписанный. Повторить: vpnctl cert renew --now"
+fi
 
 # ---------- итог ----------
 
 echo
 echo "${G}${B}Готово.${N} 3X-UI $XUI_VERSION, VLESS+REALITY на $PUBLIC_IP:443."
 echo
-echo "Пользователи:   ${B}vpnctl user add имя${N}   (vpnctl help – все команды)"
+echo "Пользователи:   ${B}vpnctl user add имя${N}   (подписка одной ссылкой; vpnctl help – все команды)"
+echo "Сертификат:     $( [[ $ACME == yes ]] && echo "Let's Encrypt на IP, продлевается таймером vpnkit-cert" || echo "самоподписанный (--no-acme или частный IP)")"
 echo "Проверка:       ${B}vpnctl check${N}"
 echo "Панель (только через SSH-туннель, на своём компьютере):"
 echo "  ssh -N -L 2053:127.0.0.1:$PANEL_PORT root@$PUBLIC_IP"

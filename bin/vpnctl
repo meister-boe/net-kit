@@ -2,15 +2,16 @@
 # vpnctl – пользователи, проверка и резервная копия сервера vpnkit (3X-UI, VLESS+REALITY).
 #
 #   vpnctl user add имя [--gb 50] [--days 30] [--devices 3]
-#   vpnctl user list | link имя | limit имя [--gb N] [--days N] [--devices N]
+#   vpnctl user list | link имя [--all] | limit имя [--gb N] [--days N] [--devices N]
 #   vpnctl user off имя | on имя | del имя [-y]
 #   vpnctl check
+#   vpnctl cert [renew [--now]]
 #   vpnctl backup [--recipient age1...]
 #   vpnctl version
 #
-# Ходит только в панель на 127.0.0.1. Наружу – лишь `check`, когда проверяет, что
-# сайт маскировки отвечает по TLS 1.3. Самообновления нет: новая версия ставится
-# повторным запуском install.sh из своего репозитория.
+# Ходит только в панель на 127.0.0.1. Наружу – `check` (сайт маскировки отвечает
+# по TLS 1.3) и `cert renew` (lego к Let's Encrypt). Самообновления нет: новая
+# версия ставится повторным запуском install.sh из своего репозитория.
 [ -n "${BASH_VERSION:-}" ] || { echo "Запустите через bash." >&2; exit 1; }
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8
@@ -22,6 +23,8 @@ HERE=$(dirname "$(readlink -f "$0")")
 BACKUP_DIR=/root/vpnkit-backups
 BACKUP_KEEP=5
 FLOW=xtls-rprx-vision
+LEGO=/opt/lego/current/lego
+ACME_ROOT=/var/www/vpnkit-acme
 
 [[ $EUID -eq 0 ]] || die "Запустите от root."
 read_env "$VPNKIT_ENV" "${VPNKIT_KEYS[@]}" BACKUP_RECIPIENT
@@ -66,16 +69,29 @@ parse_limits() { # аргументы → глобальные L_GB L_DAYS L_DEV
 
 # ---------- пользователи ----------
 
-show_link() { # имя
-  local links
-  links=$(api GET "clients/links/$1" | jq -r '.[]' | clean)
-  [[ -n $links ]] || die "Панель не вернула ссылку для $1"
+sub_url() { echo "https://$PUBLIC_IP/$SUB_PATH/$1"; }
+
+show_link() { # имя [--all]
+  local sid url links
+  sid=$(client "$1" | jq -r '.subId // empty' | clean)
+  [[ -n $sid ]] || die "У пользователя $1 нет подписки"
+  url=$(sub_url "$sid")
   echo
-  echo "Ссылка ${B}$1${N} – вставьте в Happ, Hiddify, v2rayN, v2rayNG или Streisand:"
+  echo "Подписка ${B}$1${N} – одна ссылка на все протоколы. Вставьте в Happ, Hiddify,"
+  echo "v2rayN, v2rayNG, Streisand или FlClash:"
   echo
-  echo "$links"
+  echo "$url"
   echo
-  command -v qrencode >/dev/null && head -1 <<<"$links" | qrencode -t ANSIUTF8 -m 1
+  command -v qrencode >/dev/null && qrencode -t ANSIUTF8 -m 1 "$url"
+  if [[ ${2-} == --all ]]; then
+    links=$(api GET "clients/links/$1" | jq -r '.[]' | clean)
+    echo "Отдельные ссылки:"; echo; echo "$links"; echo
+  else
+    echo "${D}Отдельные ссылки по протоколам: vpnctl user link $1 --all${N}"
+  fi
+  if ! cert_trusted; then
+    echo "${Y}Сертификат самоподписанный – часть приложений не примет подписку, берите ссылки --all${N}"
+  fi
   return 0
 }
 
@@ -84,7 +100,7 @@ cmd_add() {
   parse_limits "$@"
   [[ -z $(client "$name") ]] || die "Пользователь $name уже есть: vpnctl user link $name"
   local body
-  body=$(jq -nc --arg e "$name" --arg s "$(openssl rand -hex 8)" --arg f "$FLOW" \
+  body=$(jq -nc --arg e "$name" --arg s "$(openssl rand -hex 12)" --arg f "$FLOW" \
     --argjson t "${L_GB:-0}" --argjson x "${L_DAYS:-0}" --argjson l "${L_DEV:-0}" --argjson i "$INBOUND_ID" \
     '{client: {email: $e, subId: $s, flow: $f, totalGB: $t, expiryTime: $x, limitIp: $l, enable: true},
       inboundIds: [$i]}')
@@ -93,7 +109,7 @@ cmd_add() {
   show_link "$name"
 }
 
-cmd_link() { valid_name "${1-}"; need_client "$1"; show_link "$1"; }
+cmd_link() { valid_name "${1-}"; need_client "$1"; show_link "$1" "${2-}"; }
 
 cmd_list() {
   local now; now=$(($(date +%s) * 1000))
@@ -149,6 +165,59 @@ cmd_del() {
   fi
   api POST "clients/del/$name" >/dev/null
   say "Пользователь $name удалён"
+}
+
+# ---------- сертификат ----------
+
+reload_nginx() {
+  nginx -t -q || die "nginx -t не проходит – сертификат не перечитан"
+  if [[ -d /run/systemd/system ]]; then systemctl reload nginx; else nginx -s reload; fi
+}
+# Доверенный ли сертификат: выдан не самим собой.
+cert_trusted() {
+  local f=$VPNKIT_TLS/fullchain.pem
+  [[ -f $f ]] && [[ $(openssl x509 -in "$f" -noout -issuer) != "issuer=CN=$PUBLIC_IP"* ]] &&
+    [[ $(openssl x509 -in "$f" -noout -issuer) != "issuer=CN = $PUBLIC_IP"* ]]
+}
+
+self_signed() {
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+    -subj "/CN=$PUBLIC_IP" -addext "subjectAltName=IP:$PUBLIC_IP" \
+    -keyout "$VPNKIT_TLS/privkey.pem.new" -out "$VPNKIT_TLS/fullchain.pem.new" 2>/dev/null
+  chmod 600 "$VPNKIT_TLS/privkey.pem.new"
+  mv -f "$VPNKIT_TLS/privkey.pem.new" "$VPNKIT_TLS/privkey.pem"
+  mv -f "$VPNKIT_TLS/fullchain.pem.new" "$VPNKIT_TLS/fullchain.pem"
+}
+
+cmd_cert() {
+  case ${1-} in
+    "")
+      local f=$VPNKIT_TLS/fullchain.pem
+      [[ -f $f ]] || die "Нет $f – запустите install.sh"
+      openssl x509 -in "$f" -noout -subject -issuer -enddate -ext subjectAltName 2>/dev/null | clean
+      if [[ $ACME == yes ]]; then note "продление: Let's Encrypt через lego, таймер vpnkit-cert"
+      else note "самоподписанный: --no-acme или частный IP"; fi ;;
+    renew)
+      if [[ $ACME == yes ]]; then
+        local args=(run --accept-tos --path "$VPNKIT_LEGO" --http --http.webroot "$ACME_ROOT"
+          --domains "$PUBLIC_IP" --cert.name vpnkit --profile shortlived
+          --deploy-hook "/usr/local/sbin/vpnctl cert deploy")
+        [[ ${2-} == --now ]] && args+=(--no-random-sleep)
+        install -d -m 700 "$VPNKIT_LEGO"
+        "$LEGO" "${args[@]}"
+      elif ! openssl x509 -in "$VPNKIT_TLS/fullchain.pem" -noout -checkend $((7 * 86400)) >/dev/null 2>&1; then
+        self_signed && reload_nginx && say "Самоподписанный сертификат перевыпущен"
+      fi ;;
+    deploy)
+      # Вызывается lego после выпуска или продления.
+      install -m 644 "$VPNKIT_LEGO/certificates/vpnkit.crt" "$VPNKIT_TLS/fullchain.pem.new"
+      install -m 600 "$VPNKIT_LEGO/certificates/vpnkit.key" "$VPNKIT_TLS/privkey.pem.new"
+      mv -f "$VPNKIT_TLS/privkey.pem.new" "$VPNKIT_TLS/privkey.pem"
+      mv -f "$VPNKIT_TLS/fullchain.pem.new" "$VPNKIT_TLS/fullchain.pem"
+      reload_nginx
+      say "Сертификат Let's Encrypt установлен" ;;
+    *) die "vpnctl cert [renew [--now] | deploy]" ;;
+  esac
 }
 
 # ---------- проверка ----------
@@ -210,6 +279,30 @@ cmd_check() {
   else
     bad "подключения #$INBOUND_ID нет в панели"
   fi
+
+  local f=$VPNKIT_TLS/fullchain.pem body code sid
+  if [[ ! -f $f ]]; then bad "нет сертификата $f"
+  elif ! openssl x509 -in "$f" -noout -checkend 86400 >/dev/null 2>&1; then bad "сертификат истекает меньше чем через сутки: vpnctl cert renew --now"
+  elif cert_trusted; then ok "сертификат доверенный, до $(openssl x509 -in "$f" -noout -enddate | cut -d= -f2)"
+  elif [[ $ACME == yes ]]; then bad "Let's Encrypt не выдал сертификат, стоит самоподписанный: vpnctl cert renew --now"
+  else note "сертификат самоподписанный (--no-acme или частный IP)"; fi
+  if [[ -d /run/systemd/system ]]; then
+    if systemctl is-active -q vpnkit-cert.timer; then ok "таймер продления сертификата работает"
+    else bad "таймер vpnkit-cert.timer не запущен"; fi
+  fi
+
+  body=$(mktemp)
+  code=$(curl -s -m 5 -o "$body" -w '%{http_code}' http://127.0.0.1/ || true)
+  if [[ $code == 200 ]] && ! grep -qi 'nginx' "$body"; then ok "порт 80 отдаёт сайт-приманку"
+  else bad "порт 80: HTTP $code или стандартная страница nginx"; fi
+  code=$(curl -sk -m 5 -o "$body" -w '%{http_code}' https://127.0.0.1/ || true)
+  if [[ $code == 200 ]]; then ok "443 по IP отдаёт сайт-приманку"; else bad "443 по IP: HTTP $code"; fi
+  sid=$(clients | jq -r '[.[] | .subId // empty | select(. != "")][0] // empty')
+  if [[ -n $sid ]]; then
+    code=$(curl -sk -m 5 -o "$body" -w '%{http_code}' "https://127.0.0.1/$SUB_PATH/$sid" || true)
+    if [[ $code == 200 && -s $body ]]; then ok "подписка отвечает через 443"; else bad "подписка через 443: HTTP $code"; fi
+  fi
+  rm -f "$body"
 
   if echo | timeout 8 openssl s_client -connect "$REALITY_SNI:443" -servername "$REALITY_SNI" \
        -tls1_3 -alpn h2 2>/dev/null | grep -q 'ALPN protocol: h2'; then
@@ -275,12 +368,13 @@ key="${1-} ${2-}"; key=${key,,}
 case $key in
   "user add") shift 2; cmd_add "$@" ;;
   "user list") cmd_list ;;
-  "user link") cmd_link "${3-}" ;;
+  "user link") cmd_link "${3-}" "${4-}" ;;
   "user limit") shift 2; cmd_limit "$@" ;;
   "user off") cmd_toggle "${3-}" false ;;
   "user on") cmd_toggle "${3-}" true ;;
   "user del") shift 2; cmd_del "$@" ;;
   "check "*) cmd_check ;;
+  "cert "*) shift; cmd_cert "$@" ;;
   "backup "*) shift; cmd_backup "$@" ;;
   "version "*) cmd_version ;;
   *) usage ;;

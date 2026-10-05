@@ -5,7 +5,7 @@
 set -Eeuo pipefail
 
 PASS=0
-inst() { /src/install.sh ${VPNKIT_TARBALL:+--tarball "$VPNKIT_TARBALL"} "$@"; }
+inst() { /src/install.sh ${VPNKIT_OFFLINE:+--offline-dir "$VPNKIT_OFFLINE"} "$@"; }
 step() { printf '\n\033[1m--- %s\033[0m\n' "$*"; }
 pass() { printf '\033[32mPASS\033[0m %s\n' "$*"; PASS=$((PASS + 1)); }
 fail() { printf '\033[31mFAIL\033[0m %s\n' "$*"; exit 1; }
@@ -31,10 +31,14 @@ expect "панель остановлена" bash -c '! pgrep -u xui >/dev/null'
 expect "443 свободен" bash -c '! ss -Hltn "sport = :443" | grep -q .'
 expect "include убран из nginx.conf" bash -c '! grep -q vpnkit-stream /etc/nginx/nginx.conf'
 expect "nginx -t проходит" nginx -t -q
+expect "нет сайта vpnkit в nginx" test ! -e /etc/nginx/conf.d/vpnkit.conf
+expect "нет приманки" test ! -e /var/www/vpnkit
+expect "стандартный сайт nginx возвращён" test -L /etc/nginx/sites-enabled/default
+expect "нет /opt/lego" test ! -e /opt/lego
 expect "база клиентов на месте" test -f /var/lib/x-ui/x-ui.db
 expect "vpnkit.env на месте" test -f /etc/vpnkit/vpnkit.env
 expect "пользователь xui на месте" id xui
-expect "проверенный архив в кэше" test -f /var/cache/vpnkit/x-ui-*-linux-*.tar.gz
+expect "проверенные архивы в кэше" bash -c "ls /var/cache/vpnkit/x-ui-*.tar.gz /var/cache/vpnkit/lego_*.tar.gz >/dev/null"
 if has_systemd; then
   expect "юнита x-ui нет" bash -c '! systemctl cat x-ui >/dev/null 2>&1'
 fi
