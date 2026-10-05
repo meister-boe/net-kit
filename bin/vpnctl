@@ -1,0 +1,279 @@
+#!/usr/bin/env bash
+# vpnctl – пользователи, проверка и резервная копия сервера vpnkit (3X-UI, VLESS+REALITY).
+#
+#   vpnctl user add имя [--gb 50] [--days 30] [--devices 3]
+#   vpnctl user list | link имя | limit имя [--gb N] [--days N] [--devices N]
+#   vpnctl user off имя | on имя | del имя [-y]
+#   vpnctl check
+#   vpnctl backup [--recipient age1...]
+#   vpnctl version
+#
+# Ходит только в панель на 127.0.0.1. Наружу – лишь `check`, когда проверяет, что
+# сайт маскировки отвечает по TLS 1.3. Самообновления нет: новая версия ставится
+# повторным запуском install.sh из своего репозитория.
+[ -n "${BASH_VERSION:-}" ] || { echo "Запустите через bash." >&2; exit 1; }
+set -Eeuo pipefail
+export LC_ALL=C.UTF-8
+
+HERE=$(dirname "$(readlink -f "$0")")
+# shellcheck source=../lib/common.sh
+. "$HERE/../lib/common.sh"
+
+BACKUP_DIR=/root/vpnkit-backups
+BACKUP_KEEP=5
+FLOW=xtls-rprx-vision
+
+[[ $EUID -eq 0 ]] || die "Запустите от root."
+read_env "$VPNKIT_ENV" "${VPNKIT_KEYS[@]}" BACKUP_RECIPIENT
+[[ $INBOUND_ID =~ ^[0-9]+$ ]] || die "В $VPNKIT_ENV нет INBOUND_ID – запустите install.sh"
+
+# ---------- общие проверки ввода ----------
+
+valid_name() { [[ ${1-} =~ ^[A-Za-z0-9_.-]{1,32}$ ]] || die "Имя: латиница, цифры, _ . - (до 32 символов)."; }
+# Числа: «08» – не восьмеричное, а 30 цифр не переполняют счёт.
+gb_bytes() { [[ ${1-} =~ ^[0-9]{1,6}$ ]] || die "--gb: целое число гигабайт до 999999"; echo $((10#$1 * 1073741824)); }
+days_ms() {
+  [[ ${1-} =~ ^[0-9]{1,5}$ ]] || die "--days: целое число дней до 99999"
+  ((10#$1 == 0)) && { echo 0; return; }
+  echo $((($(date +%s) + 10#$1 * 86400) * 1000))
+}
+devices_n() { [[ ${1-} =~ ^[0-9]{1,4}$ ]] || die "--devices: целое число"; echo $((10#$1)); }
+human() {
+  awk -v b="$1" 'BEGIN { split("Б КБ МБ ГБ ТБ", u, " "); i = 1; while (b >= 1024 && i < 5) { b /= 1024; i++ }
+    printf (i == 1 ? "%d %s" : "%.1f %s"), b, u[i] }'
+}
+
+clients() { api GET clients/list | jq -c 'if type == "array" then . else .clients end'; }
+client() { clients | jq -c --arg e "$1" 'map(select(.email == $e))[0] // empty'; }
+need_client() { [[ -n $(client "$1") ]] || die "Нет пользователя $1"; }
+
+# Разбор --gb/--days/--devices (и форм --gb=50); печатает присвоения для eval-free чтения.
+parse_limits() { # аргументы → глобальные L_GB L_DAYS L_DEV (пусто – не задано)
+  L_GB="" L_DAYS="" L_DEV=""
+  local a v
+  while [[ $# -gt 0 ]]; do
+    a=$1; v=""
+    if [[ $a == --*=* ]]; then v=${a#*=}; a=${a%%=*}; shift; else v=${2-}; shift; [[ $# -gt 0 ]] && shift; fi
+    [[ -n $v ]] || die "У параметра $a нет значения"
+    case $a in
+      --gb) L_GB=$(gb_bytes "$v") ;;
+      --days) L_DAYS=$(days_ms "$v") ;;
+      --devices) L_DEV=$(devices_n "$v") ;;
+      *) die "Неизвестный параметр: $a" ;;
+    esac
+  done
+}
+
+# ---------- пользователи ----------
+
+show_link() { # имя
+  local links
+  links=$(api GET "clients/links/$1" | jq -r '.[]' | clean)
+  [[ -n $links ]] || die "Панель не вернула ссылку для $1"
+  echo
+  echo "Ссылка ${B}$1${N} – вставьте в Happ, Hiddify, v2rayN, v2rayNG или Streisand:"
+  echo
+  echo "$links"
+  echo
+  command -v qrencode >/dev/null && head -1 <<<"$links" | qrencode -t ANSIUTF8 -m 1
+  return 0
+}
+
+cmd_add() {
+  local name=${1-}; valid_name "$name"; shift
+  parse_limits "$@"
+  [[ -z $(client "$name") ]] || die "Пользователь $name уже есть: vpnctl user link $name"
+  local body
+  body=$(jq -nc --arg e "$name" --arg s "$(openssl rand -hex 8)" --arg f "$FLOW" \
+    --argjson t "${L_GB:-0}" --argjson x "${L_DAYS:-0}" --argjson l "${L_DEV:-0}" --argjson i "$INBOUND_ID" \
+    '{client: {email: $e, subId: $s, flow: $f, totalGB: $t, expiryTime: $x, limitIp: $l, enable: true},
+      inboundIds: [$i]}')
+  api POST clients/add "$body" >/dev/null
+  say "Пользователь $name добавлен"
+  show_link "$name"
+}
+
+cmd_link() { valid_name "${1-}"; need_client "$1"; show_link "$1"; }
+
+cmd_list() {
+  local now; now=$(($(date +%s) * 1000))
+  printf "${B}%-20s %-22s %-12s %-10s %s${N}\n" "Пользователь" "Трафик" "До" "Статус" "Был в сети"
+  clients | jq -r '.[] | [.email, ((.traffic.up // 0) + (.traffic.down // 0)), (.totalGB // 0),
+      (.expiryTime // 0), .enable, (.traffic.lastOnline // 0)] | @tsv' | clean |
+  while IFS=$'\t' read -r email used total exp en last; do
+    local tr till st seen
+    tr=$(human "$used"); ((total > 0)) && tr="$tr / $(human "$total")"
+    if ((exp > 0)); then till=$(date -d "@$((exp / 1000))" +%d.%m.%Y); else till="бессрочно"; fi
+    if [[ $en != true ]]; then st="${R}выключен${N}"
+    elif ((exp > 0 && exp < now)); then st="${Y}истёк${N}"
+    elif ((total > 0 && used >= total)); then st="${Y}лимит${N}"
+    else st="${G}активен${N}"; fi
+    if ((last > 0)); then seen=$(date -d "@$((last / 1000))" '+%d.%m %H:%M'); else seen="–"; fi
+    printf "%-20s %-22s %-12s %-19s %s\n" "$email" "$tr" "$till" "$st" "$seen"
+  done
+}
+
+# Обновление берёт полную запись клиента и меняет только нужные поля: id и ключи
+# остаются прежними, ссылка у пользователя не ломается.
+update_client() { # имя jq-фильтр [аргументы jq]
+  local name=$1 filter=$2 rec body; shift 2
+  rec=$(client "$name")
+  body=$(jq -c "$@" "{id: .uuid, email, subId, flow, totalGB, expiryTime, limitIp, limitHwid, tgId, enable, comment} | $filter" <<<"$rec")
+  api POST "clients/update/$name" "$body" >/dev/null
+}
+
+cmd_limit() {
+  local name=${1-}; valid_name "$name"; shift; need_client "$name"
+  parse_limits "$@"
+  [[ -n $L_GB$L_DAYS$L_DEV ]] || die "Укажите --gb, --days или --devices (0 – без ограничения)"
+  local f="."
+  [[ -n $L_GB ]] && f+=' | .totalGB = $gb'
+  [[ -n $L_DAYS ]] && f+=' | .expiryTime = $days'
+  [[ -n $L_DEV ]] && f+=' | .limitIp = $dev'
+  update_client "$name" "$f" --argjson gb "${L_GB:-0}" --argjson days "${L_DAYS:-0}" --argjson dev "${L_DEV:-0}"
+  say "Лимиты $name обновлены (0 – без ограничения)"
+}
+
+cmd_toggle() { # имя true|false
+  valid_name "${1-}"; need_client "$1"
+  update_client "$1" '.enable = $v' --argjson v "$2"
+  if [[ $2 == true ]]; then say "Пользователь $1 включён"; else say "Пользователь $1 выключен"; fi
+}
+
+cmd_del() {
+  local name=${1-} ans=""; valid_name "$name"; need_client "$name"
+  if [[ ${2-} != -y ]]; then
+    [[ -t 0 ]] || die "Без терминала удаление только с -y"
+    read -rp "Удалить $name? Ссылка перестанет работать. [y/N] " ans
+    [[ $ans =~ ^[yYдД]$ ]] || { echo "Отменено."; return; }
+  fi
+  api POST "clients/del/$name" >/dev/null
+  say "Пользователь $name удалён"
+}
+
+# ---------- проверка ----------
+
+BAD=0
+ok()  { printf '%s\n' "${G}✓${N} $*"; }
+bad() { printf '%s\n' "${R}✗${N} $*"; BAD=$((BAD + 1)); }
+note() { printf '%s\n' "${D}·  $*${N}"; }
+
+listen_addrs() { ss -Hltn "sport = :$1" | awk '{print $4}'; }
+
+check_perm() { # файл режим владелец
+  local m o
+  [[ -e $1 ]] || { bad "нет $1"; return; }
+  m=$(stat -c %a "$1"); o=$(stat -c %U "$1")
+  if [[ $m == "$2" && $o == "$3" ]]; then ok "$1: $m $o"; else bad "$1: $m $o (нужно $2 $3)"; fi
+}
+
+cmd_check() {
+  local pid user addrs
+  if pid=$(pgrep -u xui -f '^/opt/3x-ui/current/x-ui' | head -1) && [[ -n $pid ]]; then
+    user=$(ps -o user= -p "$pid" | tr -d ' ')
+    ok "панель работает (pid $pid, пользователь $user)"
+  else
+    bad "панель не запущена (systemctl status x-ui)"
+  fi
+  if pgrep -u root -f '^(/opt/3x-ui/|/var/lib/x-ui/bin/)' >/dev/null; then bad "панель или Xray работают от root"; fi
+
+  addrs=$(listen_addrs "$PANEL_PORT")
+  if [[ -z $addrs ]]; then bad "панель не слушает порт $PANEL_PORT"
+  elif grep -qv '^127\.0\.0\.1:' <<<"$addrs"; then bad "панель слушает наружу: $(tr '\n' ' ' <<<"$addrs")"
+  else ok "панель слушает только 127.0.0.1:$PANEL_PORT"; fi
+
+  addrs=$(listen_addrs "$XRAY_PORT")
+  if [[ -z $addrs ]]; then bad "Xray не слушает порт $XRAY_PORT"
+  elif grep -qv '^127\.0\.0\.1:' <<<"$addrs"; then bad "Xray слушает наружу: $(tr '\n' ' ' <<<"$addrs")"
+  else ok "Xray слушает только 127.0.0.1:$XRAY_PORT"; fi
+
+  if nginx -t -q 2>/dev/null; then ok "конфиг nginx корректен"; else bad "nginx -t не проходит"; fi
+  if [[ -n $(listen_addrs 443) ]]; then ok "порт 443 слушается"; else bad "порт 443 никто не слушает"; fi
+
+  check_perm "$VPNKIT_ENV" 600 root
+  check_perm /etc/vpnkit 700 root
+  check_perm /var/lib/x-ui 750 xui
+  [[ -e /var/lib/x-ui/x-ui.db ]] && check_perm /var/lib/x-ui/x-ui.db 600 xui
+
+  local inb
+  if inb=$(api GET "inbounds/get/$INBOUND_ID" 2>/dev/null); then
+    if [[ $(jq -r '.enable' <<<"$inb") == true ]]; then ok "подключение #$INBOUND_ID включено"
+    else bad "подключение #$INBOUND_ID выключено"; fi
+  else
+    bad "подключения #$INBOUND_ID нет в панели"
+  fi
+
+  if echo | timeout 8 openssl s_client -connect "$REALITY_SNI:443" -servername "$REALITY_SNI" \
+       -tls1_3 -alpn h2 2>/dev/null | grep -q 'ALPN protocol: h2'; then
+    ok "сайт маскировки $REALITY_SNI отвечает по TLS 1.3 и HTTP/2"
+  else
+    bad "сайт маскировки $REALITY_SNI не отвечает по TLS 1.3 + h2 – смените --sni"
+  fi
+
+  if command -v timedatectl >/dev/null && [[ $(timedatectl show -p NTPSynchronized --value 2>/dev/null) == yes ]]; then
+    ok "время синхронизировано"
+  else
+    note "синхронизацию времени проверить не удалось; при сдвиге больше минуты REALITY не работает"
+  fi
+  local used; used=$(df -P / | awk 'NR == 2 {gsub("%", "", $5); print $5}')
+  if ((used >= 95)); then bad "диск заполнен на $used%"; else ok "диск занят на $used%"; fi
+
+  echo
+  if ((BAD == 0)); then echo "${G}${B}Всё в порядке.${N}"; else echo "${R}${B}Проблем: $BAD.${N}"; return 1; fi
+}
+
+# ---------- резервная копия ----------
+
+# Копия всегда шифруется age на открытый ключ: на сервере лежит только шифротекст,
+# расшифровать его можно лишь закрытым ключом, который у вас, а не на сервере.
+cmd_backup() {
+  local recipient=${BACKUP_RECIPIENT-} out tmp
+  case ${1-} in
+    --recipient) recipient=${2-} ;;
+    --recipient=*) recipient=${1#*=} ;;
+    "") ;;
+    *) die "vpnctl backup [--recipient age1...]" ;;
+  esac
+  [[ $recipient =~ ^age1[0-9a-z]{58}$ ]] || die "Нужен открытый ключ age: vpnctl backup --recipient age1... (создать пару: age-keygen на своём компьютере)"
+  install -d -m 700 "$BACKUP_DIR"
+  tmp=$(mktemp -d); trap 'rm -rf -- "$tmp"' RETURN
+  install -d -m 700 "$tmp/var/lib/x-ui" "$tmp/etc"
+  # Снимок базы средствами SQLite: панель продолжает работать, копия целостная.
+  sqlite3 /var/lib/x-ui/x-ui.db ".backup '$tmp/var/lib/x-ui/x-ui.db'"
+  cp -a /etc/vpnkit "$tmp/etc/"
+  [[ -f /etc/nginx/vpnkit-stream.conf ]] && cp -a /etc/nginx/vpnkit-stream.conf "$tmp/etc/"
+  out="$BACKUP_DIR/vpnkit-$(date +%Y%m%d-%H%M%S).tar.gz.age"
+  (umask 077; tar -czf - -C "$tmp" . | age -r "$recipient" -o "$out")
+  # Ротация: оставляем последние $BACKUP_KEEP копий.
+  find "$BACKUP_DIR" -maxdepth 1 -name 'vpnkit-*.tar.gz.age' -printf '%T@ %p\n' | sort -rn |
+    tail -n +$((BACKUP_KEEP + 1)) | cut -d' ' -f2- | xargs -r rm -f --
+  say "Копия: ${B}$out${N} ($(du -h "$out" | cut -f1)), зашифрована на $recipient"
+  echo "Расшифровать на своём компьютере: age -d -i ключ.txt файл | tar -xz"
+  if [[ ${1-} == --recipient* && -z ${BACKUP_RECIPIENT-} ]]; then
+    BACKUP_RECIPIENT=$recipient
+    write_env "$VPNKIT_ENV" "${VPNKIT_KEYS[@]}" BACKUP_RECIPIENT
+    note "ключ запомнен в $VPNKIT_ENV, дальше достаточно vpnctl backup"
+  fi
+}
+
+cmd_version() {
+  local v; read_env "$HERE/../versions.env" XUI_VERSION
+  echo "vpnkit: 3X-UI $XUI_VERSION (закреплена), панель сообщает: $(api GET server/status 2>/dev/null | jq -r '.appStats.version // .xray.version // "?"' | clean)"
+}
+
+usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; }
+
+key="${1-} ${2-}"; key=${key,,}
+case $key in
+  "user add") shift 2; cmd_add "$@" ;;
+  "user list") cmd_list ;;
+  "user link") cmd_link "${3-}" ;;
+  "user limit") shift 2; cmd_limit "$@" ;;
+  "user off") cmd_toggle "${3-}" false ;;
+  "user on") cmd_toggle "${3-}" true ;;
+  "user del") shift 2; cmd_del "$@" ;;
+  "check "*) cmd_check ;;
+  "backup "*) shift; cmd_backup "$@" ;;
+  "version "*) cmd_version ;;
+  *) usage ;;
+esac

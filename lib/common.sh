@@ -1,0 +1,63 @@
+# shellcheck shell=bash
+# Общие функции vpnkit: вывод, разбор KEY=VALUE без исполнения, вызов API панели.
+# Подключается из install.sh и vpnctl; сам ничего не делает.
+
+if [[ -t 1 ]]; then
+  G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; B=$'\e[1m'; D=$'\e[2m'; N=$'\e[0m'
+else
+  G=; Y=; R=; B=; D=; N=
+fi
+say()  { printf '%s\n' "${G}==>${N} $*"; }
+warn() { printf '%s\n' "${Y}!${N}  $*" >&2; }
+die()  { printf '%s\n' "${R}✗${N}  $*" >&2; exit 1; }
+
+# Данные из панели и сети печатаются только через clean: управляющие символы
+# (ESC и прочие) вырезаются, чтобы чужая строка не управляла терминалом.
+clean() { LC_ALL=C tr -d '\000-\010\013-\037\177'; }
+
+# read_env ФАЙЛ КЛЮЧ... – читает только перечисленные ключи формата KEY=VALUE.
+# Файл не исполняется: подстановки, кавычки и команды в нём – просто текст.
+read_env() {
+  local file=$1 line key val k; shift
+  [[ -r $file ]] || die "Нет файла $file"
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+    key=${BASH_REMATCH[1]}; val=${BASH_REMATCH[2]}
+    for k in "$@"; do
+      if [[ $k == "$key" ]]; then printf -v "$key" '%s' "$val"; fi
+    done
+  done <"$file"
+  return 0
+}
+
+# write_env ФАЙЛ КЛЮЧ... – записывает значения переменных атомарно, права 600.
+write_env() {
+  local file=$1 k tmp; shift
+  tmp=$(mktemp "${file}.XXXXXX")
+  chmod 600 "$tmp"
+  for k in "$@"; do
+    [[ ${!k-} != *$'\n'* ]] || die "Значение $k содержит перевод строки"
+    printf '%s=%s\n' "$k" "${!k-}" >>"$tmp"
+  done
+  mv -f "$tmp" "$file"
+}
+
+# api МЕТОД ПУТЬ [JSON] – запрос к панели на 127.0.0.1. Токен уходит в curl через
+# stdin (-K -), а не аргументом: так его не видно в ps и /proc/*/cmdline.
+# Схема http, потому что панель слушает только loopback; снаружи к ней ходят через SSH.
+api() {
+  local method=$1 path=$2 body=${3-} out
+  local url="http://127.0.0.1:${PANEL_PORT}/${PANEL_PATH}/panel/api/${path}"
+  [[ $API_TOKEN =~ ^[A-Za-z0-9._~+/=-]+$ ]] || die "API_TOKEN в $VPNKIT_ENV повреждён"
+  local args=(-sS -m 20 -K - -X "$method")
+  [[ -n $body ]] && args+=(-H 'Content-Type: application/json' --data-binary "$body")
+  out=$(printf 'header = "Authorization: Bearer %s"\n' "$API_TOKEN" | curl "${args[@]}" "$url") \
+    || die "Панель не отвечает на 127.0.0.1:${PANEL_PORT} (systemctl status x-ui)"
+  if [[ $(jq -r '.success' <<<"$out" 2>/dev/null) != true ]]; then
+    die "Панель ответила ошибкой: $(jq -r '.msg // .' <<<"$out" 2>/dev/null | head -c 300 | clean)"
+  fi
+  jq -c '.obj' <<<"$out"
+}
+
+VPNKIT_ENV=${VPNKIT_ENV:-/etc/vpnkit/vpnkit.env}
+VPNKIT_KEYS=(PANEL_PORT PANEL_PATH PANEL_USER PANEL_PASS API_TOKEN PUBLIC_IP REALITY_SNI XRAY_PORT INBOUND_ID)
