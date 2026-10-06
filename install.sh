@@ -3,10 +3,12 @@
 # VLESS+REALITY на 127.0.0.1 и nginx на 443, который пропускает к нему трафик.
 #
 #   sudo ./install.sh [--ip ПУБЛИЧНЫЙ_IP] [--sni www.microsoft.com] [--xhttp-sni www.apple.com]
+#                     [--mtproto-sni www.cloudflare.com]
 #                     [--no-acme] [--offline-dir КАТАЛОГ]
 #
 # Подключения: VLESS+REALITY (TCP) и VLESS+XHTTP+REALITY за nginx на 443 по разным SNI,
-# Hysteria2 с обфускацией salamander на UDP 443. Все три – в одной подписке.
+# Hysteria2 с обфускацией salamander на UDP 443 и MTProto для Telegram (FakeTLS) за тем же
+# nginx по своему SNI. Всё – в одной подписке.
 #   sudo ./install.sh --uninstall [--purge] [-y]
 #
 # --uninstall убирает службу, /opt/3x-ui, /opt/vpnkit и правило nginx, но оставляет
@@ -48,12 +50,13 @@ XUI_ENVS=(XUI_DB_FOLDER=$XUI_HOME XUI_BIN_FOLDER=$XUI_HOME/bin XUI_LOG_FOLDER=$X
 
 # ---------- параметры ----------
 
-ARG_IP="" ARG_SNI="www.microsoft.com" ARG_XHTTP_SNI="www.apple.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
+ARG_IP="" ARG_SNI="www.microsoft.com" ARG_XHTTP_SNI="www.apple.com" ARG_MTP_SNI="www.cloudflare.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
 while [[ $# -gt 0 ]]; do
   case $1 in
     --ip) ARG_IP=${2-}; shift 2 ;;
     --sni) ARG_SNI=${2-}; shift 2 ;;
     --xhttp-sni) ARG_XHTTP_SNI=${2-}; shift 2 ;;
+    --mtproto-sni) ARG_MTP_SNI=${2-}; shift 2 ;;
     --offline-dir) ARG_OFFLINE=${2-}; shift 2 ;;
     --no-acme) NO_ACME=yes; shift ;;
     --uninstall) MODE=uninstall; shift ;;
@@ -66,6 +69,8 @@ done
 [[ $ARG_SNI =~ ^[A-Za-z0-9.-]{1,253}$ ]] || die "--sni: доменное имя, например www.microsoft.com"
 [[ $ARG_XHTTP_SNI =~ ^[A-Za-z0-9.-]{1,253}$ ]] || die "--xhttp-sni: доменное имя, например www.apple.com"
 [[ $ARG_XHTTP_SNI != "$ARG_SNI" ]] || die "--xhttp-sni должен отличаться от --sni: nginx разводит подключения по SNI"
+[[ $ARG_MTP_SNI =~ ^[A-Za-z0-9.-]{1,253}$ ]] || die "--mtproto-sni: доменное имя, например www.cloudflare.com"
+[[ $ARG_MTP_SNI != "$ARG_SNI" && $ARG_MTP_SNI != "$ARG_XHTTP_SNI" ]] || die "--mtproto-sni должен отличаться от --sni и --xhttp-sni"
 
 [[ $EUID -eq 0 ]] || die "Запустите от root."
 command -v apt-get >/dev/null || die "Нужен Debian или Ubuntu (apt-get)."
@@ -231,6 +236,8 @@ ln -sfn "$lego_dest" "$OPT_LEGO/current"
 # Xray – ссылкой на бинарник в /opt (xui его не изменит), геобазы – копией: панель
 # умеет их обновлять и пишет рядом config.json.
 ln -sfn "$OPT_XUI/current/bin/xray-linux-$ARCH" "$XUI_HOME/bin/xray-linux-$ARCH"
+# mtg (MTProto) панель ищет там же; имя ссылки = имя бинарника, по нему она снимает зависшие процессы.
+ln -sfn "$OPT_XUI/current/bin/mtg-linux-$ARCH" "$XUI_HOME/bin/mtg-linux-$ARCH"
 for f in "$OPT_XUI/current/bin/"geo*.dat; do
   [[ -e $XUI_HOME/bin/${f##*/} ]] || install -o xui -g xui -m 640 "$f" "$XUI_HOME/bin/"
 done
@@ -262,6 +269,8 @@ XHTTP_PORT=${XHTTP_PORT:-$(rand_port)}
 XHTTP_SNI=${XHTTP_SNI:-$ARG_XHTTP_SNI}
 XHTTP_PATH=${XHTTP_PATH:-$(rand_alnum 12)}
 HY2_OBFS=${HY2_OBFS:-$(rand_alnum 24)}
+MTP_PORT=${MTP_PORT:-$(rand_port)}
+MTP_SNI=${MTP_SNI:-$ARG_MTP_SNI}
 NGINX_DEFAULT_OFF=${NGINX_DEFAULT_OFF:-no}
 if [[ -n $ARG_IP ]]; then
   PUBLIC_IP=$ARG_IP
@@ -451,11 +460,34 @@ fi
 # Закрепить сертификат в ссылках Hysteria2 (для самоподписанного) и перезапустить Xray.
 /usr/local/sbin/vpnctl cert sync >/dev/null
 
+# ---------- MTProto для Telegram ----------
+
+# mtg (отдельный процесс от xui) слушает 127.0.0.1 и принимает proxy_protocol от nginx.
+# Ссылка tg:// получает IP:443 через запись Host: externalProxy для mtproto панель стирает.
+if [[ -n ${MTP_ID-} ]] && api GET "inbounds/get/$MTP_ID" >/dev/null 2>&1; then
+  say "Подключение MTProto #$MTP_ID уже есть"
+else
+  body=$(jq -nc --argjson port "$MTP_PORT" --arg sni "$MTP_SNI" '{
+    enable: true, remark: "telegram", listen: "127.0.0.1", port: $port, protocol: "mtproto",
+    expiryTime: 0, total: 0,
+    settings: {fakeTlsDomain: $sni, proxyProtocolListener: true, clients: []}
+  }')
+  MTP_ID=$(api POST inbounds/add "$body" | jq -r '.id')
+  [[ $MTP_ID =~ ^[0-9]+$ ]] || die "Панель не вернула id подключения MTProto"
+  api POST hosts/add "$(jq -nc --argjson id "$MTP_ID" --arg ip "$PUBLIC_IP" \
+    '{inboundIds: [$id], remark: "tg", hosts: [$ip], port: 443, security: "same"}')" >/dev/null
+  write_env "$VPNKIT_ENV" "${VPNKIT_KEYS[@]}"
+  say "Создано подключение MTProto #$MTP_ID (FakeTLS: $MTP_SNI)"
+fi
+
 # Клиенты, заведённые до появления новых подключений, получают и их.
-for e in $(api GET clients/list | jq -r --argjson x "$XHTTP_ID" --argjson h "$HY2_ID" \
-    '(if type == "array" then . else .clients end)[] | select((.inboundIds | index($x)) == null or (.inboundIds | index($h)) == null) | .email'); do
-  api POST "clients/$e/attach" "$(jq -nc --argjson x "$XHTTP_ID" --argjson h "$HY2_ID" '{inboundIds: [$x, $h]}')" >/dev/null
-  say "Пользователь $e подключён к XHTTP и Hysteria2"
+new_ids=$(jq -nc --argjson x "$XHTTP_ID" --argjson h "$HY2_ID" --argjson m "$MTP_ID" '[$x, $h, $m]')
+for e in $(api GET clients/list | jq -r --argjson n "$new_ids" '(if type == "array" then . else .clients end)[]
+    | select(.inboundIds as $have | any($n[]; . as $i | ($have | index($i)) == null)) | .email'); do
+  missing=$(api GET clients/list | jq -c --arg e "$e" --argjson n "$new_ids" '(if type == "array" then . else .clients end)[]
+    | select(.email == $e) | .inboundIds as $have | [$n[] | . as $i | select(($have | index($i)) == null)]')
+  api POST "clients/$e/attach" "$(jq -nc --argjson ids "$missing" '{inboundIds: $ids}')" >/dev/null
+  say "Пользователь $e подключён к новым протоколам"
 done
 
 # ---------- TLS, сайт-приманка, nginx ----------
@@ -520,10 +552,12 @@ stream {
   map \$ssl_preread_server_name \$vpnkit_backend {
     $REALITY_SNI vpnkit_reality;
     $XHTTP_SNI vpnkit_xhttp;
+    $MTP_SNI vpnkit_mtproto;
     default vpnkit_site;
   }
   upstream vpnkit_reality { server 127.0.0.1:$XRAY_PORT; }
   upstream vpnkit_xhttp { server 127.0.0.1:$XHTTP_PORT; }
+  upstream vpnkit_mtproto { server 127.0.0.1:$MTP_PORT; }
   upstream vpnkit_site { server 127.0.0.1:$SITE_PORT; }
   server {
     listen 443;

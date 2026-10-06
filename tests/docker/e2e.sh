@@ -48,6 +48,12 @@ expect "ссылка XHTTP выдана" test -n "$xlink"
 expect "ссылка Hysteria2 выдана" test -n "$hlink"
 expect "подписка содержит все три" bash -c 'curl -sk "$0" | base64 -d 2>/dev/null | grep -cE "^(vless|hysteria2)://" | grep -qx 3' "$sub"
 expect "REALITY ведёт на 127.0.0.1:443" grep -q '@127.0.0.1:443?' <<<"$link"
+tglink=$(grep -m1 '^tg://' /tmp/links.out || true)
+mtp_hex=$(printf '%s' www.cloudflare.com | od -An -tx1 | tr -d ' \n')
+expect "ссылка Telegram выдана" test -n "$tglink"
+expect "Telegram: 127.0.0.1:443 и FakeTLS-секрет на www.cloudflare.com" \
+  bash -c '[[ $0 == *server=127.0.0.1* && $0 == *port=443* && $0 == *secret=ee*$1* ]]' "$tglink" "$mtp_hex"
+expect "подписка содержит и tg://" bash -c 'curl -sk "$0" | base64 -d 2>/dev/null | grep -q "^tg://"' "$sub"
 expect "в REALITY ключ, SNI и flow vision" bash -c '[[ $0 == *security=reality* && $0 == *pbk=* && $0 == *sni=www.microsoft.com* && $0 == *flow=xtls-rprx-vision* ]]' "$link"
 expect "XHTTP: свой SNI, без flow" bash -c '[[ $0 == *sni=www.apple.com* && $0 != *flow=xtls* && $0 == *@127.0.0.1:443?* ]]' "$xlink"
 expect "Hysteria2: salamander и закреплённый сертификат" bash -c '[[ $0 == *obfs=salamander* && $0 == *pinSHA256=* && $0 == *@127.0.0.1:443?* ]]' "$hlink"
@@ -59,6 +65,9 @@ expect "плохое имя отклоняется" bash -c '! vpnctl user add "
 
 # через PORT – запрос через SOCKS на 127.0.0.1:PORT, печатает HTTP-код.
 via() { curl -s -m 20 -o /dev/null -w '%{http_code}' -x "socks5h://127.0.0.1:$1" https://www.google.com/generate_204 || true; }
+# Панель применяет конфиг асинхронно (после add Xray может перезапуститься) – ждём до 20 с.
+eventually() { local t=$1; shift; for _ in $(seq "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
+passes() { [[ $(via "$1") == 204 ]]; }
 client() { # ссылка порт – поднимает клиента Xray, печатает pid
   /src/tests/link2xray.py "$1" "$2" >"/tmp/client-$2.json"
   /opt/3x-ui/current/bin/xray-linux-* run -c "/tmp/client-$2.json" >"/tmp/client-$2.log" 2>&1 &
@@ -70,10 +79,18 @@ client_pid=$(client "$link" 10808)
 x_pid=$(client "$xlink" 10809)
 h_pid=$(client "$hlink" 10810)
 sleep 2
-code=$(via 10808); expect "REALITY: nginx:443 → Xray (ответ $code)" test "$code" = 204
-code=$(via 10809); expect "XHTTP: nginx:443 по второму SNI → Xray (ответ $code)" test "$code" = 204
-code=$(via 10810); expect "Hysteria2: UDP 443, salamander (ответ $code)" test "$code" = 204
+expect "REALITY: nginx:443 → Xray" eventually 20 passes 10808
+expect "XHTTP: nginx:443 по второму SNI → Xray" eventually 20 passes 10809
+expect "Hysteria2: UDP 443, salamander" eventually 20 passes 10810
 kill "$x_pid" "$h_pid" 2>/dev/null || true
+
+# Без клиента Telegram проверяем цепочку так: обычный TLS с SNI FakeTLS-домена через
+# nginx:443 попадает в mtg, тот не узнаёт клиента и прозрачно ведёт на настоящий сайт –
+# curl получает его сертификат (с проверкой) и ответ.
+expect "mtg запущен от xui" eventually 20 pgrep -u xui -f '^/var/lib/x-ui/bin/mtg-linux-'
+expect "mtg не от root" bash -c '! pgrep -u root -f "^/var/lib/x-ui/bin/mtg-linux-"'
+expect "nginx:443 по SNI MTProto → mtg → настоящий www.cloudflare.com" eventually 20 bash -c \
+  '[[ $(curl -s -m 10 -o /dev/null -w "%{http_code}" --resolve www.cloudflare.com:443:127.0.0.1 https://www.cloudflare.com/) =~ ^[23] ]]'
 
 step "Изменение лимитов и выключение"
 id_before=$(field alice uuid)

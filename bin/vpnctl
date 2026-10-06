@@ -46,8 +46,8 @@ human() {
     printf (i == 1 ? "%d %s" : "%.1f %s"), b, u[i] }'
 }
 
-# Все подключения vpnkit: REALITY, XHTTP, Hysteria2 (последние два – после этапа 3).
-inbound_ids() { printf '%s\n' "$INBOUND_ID" ${XHTTP_ID:+"$XHTTP_ID"} ${HY2_ID:+"$HY2_ID"} | jq -sc .; }
+# Все подключения vpnkit: REALITY, XHTTP, Hysteria2, MTProto (на старых установках – не все).
+inbound_ids() { printf '%s\n' "$INBOUND_ID" ${XHTTP_ID:+"$XHTTP_ID"} ${HY2_ID:+"$HY2_ID"} ${MTP_ID:+"$MTP_ID"} | jq -sc .; }
 
 clients() { api GET clients/list | jq -c 'if type == "array" then . else .clients end'; }
 client() { clients | jq -c --arg e "$1" 'map(select(.email == $e))[0] // empty'; }
@@ -86,9 +86,15 @@ show_link() { # имя [--all]
   echo "$url"
   echo
   command -v qrencode >/dev/null && qrencode -t ANSIUTF8 -m 1 "$url"
+  links=$(api GET "clients/links/$1" | jq -r '.[]' | clean)
+  local tg; tg=$(grep -m1 '^tg://' <<<"$links" || true)
+  if [[ -n $tg ]]; then
+    echo "Telegram – прокси MTProto, откройте ссылку на телефоне или отсканируйте QR:"
+    echo; echo "$tg"; echo
+    [[ ${2-} == --all ]] && command -v qrencode >/dev/null && qrencode -t ANSIUTF8 -m 1 "$tg"
+  fi
   if [[ ${2-} == --all ]]; then
-    links=$(api GET "clients/links/$1" | jq -r '.[]' | clean)
-    echo "Отдельные ссылки:"; echo; echo "$links"; echo
+    echo "Отдельные ссылки:"; echo; grep -v '^tg://' <<<"$links"; echo
   else
     echo "${D}Отдельные ссылки по протоколам: vpnctl user link $1 --all${N}"
   fi
@@ -282,6 +288,15 @@ cmd_check() {
   if [[ -n ${HY2_ID-} ]]; then
     if ss -Hlun "sport = :443" | grep -q .; then ok "Hysteria2 слушает UDP 443"; else bad "Hysteria2 не слушает UDP 443"; fi
   fi
+  # mtg запускается, только когда у MTProto есть хотя бы один клиент.
+  if [[ -n ${MTP_PORT-} ]] && [[ -n $(clients | jq -r '.[0].email // empty') ]]; then
+    # Панель запускает mtg при сверке раз в 10 с – даём ему время подняться.
+    for _ in $(seq 15); do [[ -n $(listen_addrs "$MTP_PORT") ]] && break; sleep 1; done
+    addrs=$(listen_addrs "$MTP_PORT")
+    if [[ -z $addrs ]]; then bad "MTProto (mtg) не слушает порт $MTP_PORT"
+    elif grep -qv '^127\.0\.0\.1:' <<<"$addrs"; then bad "MTProto слушает наружу: $(tr '\n' ' ' <<<"$addrs")"
+    else ok "MTProto (mtg) слушает только 127.0.0.1:$MTP_PORT"; fi
+  fi
 
   addrs=$(listen_addrs "$XRAY_PORT")
   if [[ -z $addrs ]]; then bad "Xray не слушает порт $XRAY_PORT"
@@ -347,11 +362,11 @@ cmd_check() {
     return 1
   }
   local sni
-  for sni in "$REALITY_SNI" ${XHTTP_SNI:+"$XHTTP_SNI"}; do
+  for sni in "$REALITY_SNI" ${XHTTP_SNI:+"$XHTTP_SNI"} ${MTP_SNI:+"$MTP_SNI"}; do
     if tls13_h2 "$sni"; then
       ok "сайт маскировки $sni отвечает по TLS 1.3 и HTTP/2"
     else
-      bad "сайт маскировки $sni не отвечает по TLS 1.3 + h2 – смените его (--sni / --xhttp-sni)"
+      bad "сайт маскировки $sni не отвечает по TLS 1.3 + h2 – смените его (--sni / --xhttp-sni / --mtproto-sni)"
     fi
   done
 

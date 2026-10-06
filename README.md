@@ -10,7 +10,8 @@
 
 ```bash
 git clone <ваш репозиторий> vpnkit && cd vpnkit
-./install.sh --ip 203.0.113.10 [--sni www.microsoft.com] [--xhttp-sni www.apple.com] [--no-acme]
+./install.sh --ip 203.0.113.10 [--sni www.microsoft.com] [--xhttp-sni www.apple.com] \
+             [--mtproto-sni www.cloudflare.com] [--no-acme]
 ```
 
 | Что | Где |
@@ -24,18 +25,25 @@ git clone <ваш репозиторий> vpnkit && cd vpnkit
 | ACME-клиент lego, версия из `versions.env` | `/opt/lego/<версия>/` |
 | Сертификат на IP | `/etc/vpnkit/tls/` (root, 700) |
 
-Три подключения, все в одной подписке:
+Четыре подключения, все в одной подписке:
 
 | Протокол | Где | Маскировка |
 |---|---|---|
 | VLESS + REALITY (TCP, flow vision) | `IP:443/tcp` → nginx → `127.0.0.1` | TLS-рукопожатие чужого сайта (`--sni`) |
 | VLESS + XHTTP + REALITY | `IP:443/tcp` → nginx → `127.0.0.1` | второй сайт (`--xhttp-sni`), трафик как HTTP/2 |
 | Hysteria2 | `IP:443/udp` напрямую | QUIC, обфускация salamander |
+| MTProto для Telegram (`tg://proxy`) | `IP:443/tcp` → nginx → `127.0.0.1` | FakeTLS под `--mtproto-sni` |
 
 nginx stream читает SNI, TLS не снимает и передаёт адрес клиента через proxy_protocol.
 XHTTP и Hysteria2 – резерв, если блокируют основной. Hysteria2 работает от `xui` с
 одной возможностью `CAP_NET_BIND_SERVICE` (занять UDP 443); с самоподписанным
 сертификатом его ссылка закрепляет сертификат по SHA256 (`pinSHA256`).
+
+MTProto обслуживает отдельный процесс `mtg` из того же архива 3X-UI, тоже от `xui`.
+Он слушает только `127.0.0.1` и принимает proxy_protocol от nginx. Подключение, не
+похожее на Telegram, он прозрачно отдаёт настоящему сайту `--mtproto-sni`. Ссылку
+`tg://` выводит `vpnctl user link`. Если позже сменить `--mtproto-sni`, у
+существующих пользователей в секрете останется прежний домен.
 Запросы к 443 без SNI REALITY (по IP, сканеры, браузер) и к 80 получают обычный
 сайт-приманку. Подписка – `https://IP/<секретный путь>/<subId>` через тот же nginx,
 сама подписка 3X-UI слушает только `127.0.0.1`.
