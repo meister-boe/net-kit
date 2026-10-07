@@ -282,6 +282,8 @@ BAD=0
 ok()  { printf '%s\n' "${G}✓${N} $*"; }
 bad() { printf '%s\n' "${R}✗${N} $*"; BAD=$((BAD + 1)); }
 note() { printf '%s\n' "${D}·  $*${N}"; }
+# Предупреждение: стоит обратить внимание, но работе не мешает – в число проблем не входит.
+heads_up() { printf '%s\n' "${Y}⚠${N}  $*"; }
 
 listen_addrs() { ss -Hltn "sport = :$1" | awk '{print $4}'; }
 
@@ -391,6 +393,9 @@ cmd_check() {
   }
   local sni
   for sni in "$REALITY_SNI" ${XHTTP_SNI:+"$XHTTP_SNI"} ${MTP_SNI:+"$MTP_SNI"}; do
+    if risky_sni "$sni"; then
+      heads_up "$sni – из целей, на которые Xray предупреждает как на повышающие риск блокировки: install.sh --sni / --xhttp-sni"
+    fi
     if tls13_h2 "$sni"; then
       ok "сайт маскировки $sni отвечает по TLS 1.3 и HTTP/2"
     else

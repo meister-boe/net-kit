@@ -2,7 +2,7 @@
 # install.sh – ставит панель 3X-UI закреплённой версии и vpnctl в /opt, поднимает
 # VLESS+REALITY на 127.0.0.1 и nginx на 443, который пропускает к нему трафик.
 #
-#   sudo ./install.sh [--ip ПУБЛИЧНЫЙ_IP] [--sni www.microsoft.com] [--xhttp-sni www.apple.com]
+#   sudo ./install.sh [--ip ПУБЛИЧНЫЙ_IP] [--sni addons.mozilla.org] [--xhttp-sni www.samsung.com]
 #                     [--mtproto-sni www.cloudflare.com] [--vless-enc]
 #                     [--no-acme] [--offline-dir КАТАЛОГ]
 #
@@ -54,7 +54,7 @@ XUI_ENVS=(XUI_DB_FOLDER=$XUI_HOME XUI_BIN_FOLDER=$XUI_HOME/bin XUI_LOG_FOLDER=$X
 
 # ---------- параметры ----------
 
-ARG_VLESS_ENC=no ARG_IP="" ARG_SNI="www.microsoft.com" ARG_XHTTP_SNI="www.apple.com" ARG_MTP_SNI="www.cloudflare.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
+ARG_VLESS_ENC=no ARG_IP="" ARG_SNI="" ARG_XHTTP_SNI="" ARG_MTP_SNI="www.cloudflare.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
 while [[ $# -gt 0 ]]; do
   case $1 in
     --ip) ARG_IP=${2-}; shift 2 ;;
@@ -71,11 +71,9 @@ while [[ $# -gt 0 ]]; do
     *) die "Неизвестный параметр: $1 (см. --help)" ;;
   esac
 done
-[[ $ARG_SNI =~ ^[A-Za-z0-9.-]{1,253}$ ]] || die "--sni: доменное имя, например www.microsoft.com"
-[[ $ARG_XHTTP_SNI =~ ^[A-Za-z0-9.-]{1,253}$ ]] || die "--xhttp-sni: доменное имя, например www.apple.com"
-[[ $ARG_XHTTP_SNI != "$ARG_SNI" ]] || die "--xhttp-sni должен отличаться от --sni: nginx разводит подключения по SNI"
+[[ -z $ARG_SNI || $ARG_SNI =~ ^[A-Za-z0-9.-]{1,253}$ ]] || die "--sni: доменное имя, например addons.mozilla.org"
+[[ -z $ARG_XHTTP_SNI || $ARG_XHTTP_SNI =~ ^[A-Za-z0-9.-]{1,253}$ ]] || die "--xhttp-sni: доменное имя, например www.samsung.com"
 [[ $ARG_MTP_SNI =~ ^[A-Za-z0-9.-]{1,253}$ ]] || die "--mtproto-sni: доменное имя, например www.cloudflare.com"
-[[ $ARG_MTP_SNI != "$ARG_SNI" && $ARG_MTP_SNI != "$ARG_XHTTP_SNI" ]] || die "--mtproto-sni должен отличаться от --sni и --xhttp-sni"
 
 [[ $EUID -eq 0 ]] || die "Запустите от root."
 command -v apt-get >/dev/null || die "Нужен Debian или Ubuntu (apt-get)."
@@ -270,16 +268,25 @@ PANEL_PATH=${PANEL_PATH:-$(rand_alnum 18)}
 PANEL_USER=${PANEL_USER:-$(rand_alnum 12)}
 PANEL_PASS=${PANEL_PASS:-$(rand_alnum 28)}
 XRAY_PORT=${XRAY_PORT:-$(rand_port)}
-REALITY_SNI=${REALITY_SNI:-$ARG_SNI}
+# SNI: явный флаг важнее сохранённого (так его меняют на работающем сервере), иначе –
+# сохранённый, иначе – значение по умолчанию вне списка рискованных у Xray.
+REALITY_SNI=${ARG_SNI:-${REALITY_SNI:-addons.mozilla.org}}
 SUB_PORT=${SUB_PORT:-$(rand_port)}
 SUB_PATH=${SUB_PATH:-$(rand_alnum 20)}
 SITE_PORT=${SITE_PORT:-$(rand_port)}
 XHTTP_PORT=${XHTTP_PORT:-$(rand_port)}
-XHTTP_SNI=${XHTTP_SNI:-$ARG_XHTTP_SNI}
+XHTTP_SNI=${ARG_XHTTP_SNI:-${XHTTP_SNI:-www.samsung.com}}
+[[ $XHTTP_SNI != "$REALITY_SNI" ]] || die "SNI XHTTP должен отличаться от SNI REALITY: nginx разводит подключения по SNI"
+for sni in "$REALITY_SNI" "$XHTTP_SNI"; do
+  if risky_sni "$sni"; then
+    warn "$sni – из целей, на которые Xray предупреждает как на повышающие риск блокировки; лучше сайт из сети вашего хостера"
+  fi
+done
 XHTTP_PATH=${XHTTP_PATH:-$(rand_alnum 12)}
 HY2_OBFS=${HY2_OBFS:-$(rand_alnum 24)}
 MTP_PORT=${MTP_PORT:-$(rand_port)}
 MTP_SNI=${MTP_SNI:-$ARG_MTP_SNI}
+[[ $MTP_SNI != "$REALITY_SNI" && $MTP_SNI != "$XHTTP_SNI" ]] || die "SNI MTProto должен отличаться от SNI REALITY и XHTTP"
 [[ $ARG_VLESS_ENC == yes ]] && VLESS_ENC=yes
 VLESS_ENC=${VLESS_ENC:-no}
 NGINX_DEFAULT_OFF=${NGINX_DEFAULT_OFF:-no}
@@ -472,7 +479,7 @@ fi
 # Идемпотентно: на новых и на старых установках доводит подключения до нужного вида.
 # harden_inbound ID – защита REALITY; на XHTTP при VLESS_ENC=yes ещё и ML-KEM.
 harden_inbound() {
-  local id=$1 inb new enc="null"
+  local id=$1 sni=$2 inb new enc="null"
   inb=$(api GET "inbounds/get/$id")
   if [[ $id == "$XHTTP_ID" && $VLESS_ENC == yes ]] &&
      [[ $(jq -r '(.settings | if type == "string" then fromjson else . end).decryption // "none"' <<<"$inb") == none ]]; then
@@ -480,17 +487,18 @@ harden_inbound() {
     [[ $enc != "" && $enc != null ]] || die "Панель не выдала ключи ML-KEM-768"
     warn "Включаю ML-KEM на XHTTP: пользователям, у кого он уже был, нужно обновить подписку"
   fi
-  new=$(jq -c --argjson enc "$enc" "$REALITY_HARDEN"'
+  new=$(jq -c --argjson enc "$enc" --arg sni "$sni" "$REALITY_HARDEN"'
     def s(f): if type == "string" then (fromjson | f | tojson) else f end;
-    .streamSettings |= s(.realitySettings |= harden)
+    .streamSettings |= s(.realitySettings |= (harden | .serverNames = [$sni] | .target = ($sni + ":443")))
     | if $enc != null then .settings |= s(.decryption = $enc.decryption | .encryption = $enc.encryption) else . end' <<<"$inb")
   if [[ $(jq -S . <<<"$new") != $(jq -S . <<<"$inb") ]]; then
     api POST "inbounds/update/$id" "$new" >/dev/null
-    say "Подключение #$id: защита REALITY$( [[ $enc != null ]] && echo " и ML-KEM-768")"
+    say "Подключение #$id: защита REALITY, цель $sni$( [[ $enc != null ]] && echo ", ML-KEM-768")"
+    if [[ -n $ARG_SNI$ARG_XHTTP_SNI ]]; then warn "Если SNI сменился – пользователям нужно обновить подписку"; fi
   fi
 }
-harden_inbound "$INBOUND_ID"
-harden_inbound "$XHTTP_ID"
+harden_inbound "$INBOUND_ID" "$REALITY_SNI"
+harden_inbound "$XHTTP_ID" "$XHTTP_SNI"
 
 # Закрепить сертификат в ссылках Hysteria2 (для самоподписанного) и перезапустить Xray.
 /usr/local/sbin/vpnctl cert sync >/dev/null

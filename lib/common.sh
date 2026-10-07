@@ -66,6 +66,13 @@ short_ids() {
     --arg c "$(openssl rand -hex 6)" --arg d "$(openssl rand -hex 8)" '[$a, $b, $c, $d]'
 }
 
+# risky_sni ДОМЕН – цель REALITY из тех, на которые Xray 26.9.9 сам предупреждает как на
+# повышающие риск блокировки (infra/conf/transport_security.go:163-168): самые частые выборы.
+risky_sni() {
+  local d=${1,,}
+  [[ $d == *.ru || $d == *.ir || $d == *.cn || $d == *apple* || $d == *icloud* || $d == *microsoft* ]]
+}
+
 # REALITY_HARDEN – jq-функция защиты REALITY от зондирования для realitySettings:
 #  maxTimediff (мс) – отказ при сдвиге времени клиента больше 90 с (повтор записанного
 #    рукопожатия); с запасом на телефоны с неточными часами;

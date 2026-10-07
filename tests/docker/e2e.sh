@@ -19,7 +19,7 @@ api_list() { # сырой список клиентов через vpnctl-биб
 field() { api_list | jq -r --arg e "$1" "map(select(.email == \$e))[0].$2"; }
 
 step "Установка"
-inst --ip 127.0.0.1 --sni www.microsoft.com
+inst --ip 127.0.0.1
 expect "vpnctl в PATH" command -v vpnctl
 expect "3X-UI в /opt" test -x /opt/3x-ui/current/x-ui
 expect "панель работает от xui" pgrep -u xui -f '^/opt/3x-ui/current/x-ui'
@@ -27,6 +27,8 @@ expect "ни панель, ни Xray не работают от root" bash -c '!
 expect "vpnkit.env: 600 root" bash -c '[[ $(stat -c "%a %U" /etc/vpnkit/vpnkit.env) == "600 root" ]]'
 expect "подписка 3X-UI слушает только loopback" bash -c '! ss -Hltn | awk "{print \$4}" | grep -Eq "^(\*|0\.0\.0\.0|\[::\]):"$(sed -n "s/^SUB_PORT=//p" /etc/vpnkit/vpnkit.env)"$"'
 expect "lego в /opt" test -x /opt/lego/current/lego
+expect "Xray не предупреждает о рискованной цели REALITY" bash -c \
+  '! { cat /var/log/x-ui/*.log 2>/dev/null; journalctl -u x-ui -q --no-pager 2>/dev/null; } | grep -q "as the target will increase"'
 expect "порт 80 – приманка, не страница nginx" bash -c 'b=$(curl -s http://127.0.0.1/); [[ $b == *"Coming soon"* && $b != *nginx* ]]'
 expect "443 по IP – приманка" bash -c 'curl -sk https://127.0.0.1/ | grep -q "Coming soon"'
 expect "сертификат самоподписанный на IP (частный адрес)" bash -c 'vpnctl cert | grep -q "issuer=CN *= *127.0.0.1"'
@@ -60,8 +62,8 @@ expect "ссылка Telegram выдана" test -n "$tglink"
 expect "Telegram: 127.0.0.1:443 и FakeTLS-секрет на www.cloudflare.com" \
   bash -c '[[ $0 == *server=127.0.0.1* && $0 == *port=443* && $0 == *secret=ee*$1* ]]' "$tglink" "$mtp_hex"
 expect "подписка содержит и tg://" bash -c 'curl -sk "$0" | base64 -d 2>/dev/null | grep -q "^tg://"' "$sub"
-expect "в REALITY ключ, SNI и flow vision" bash -c '[[ $0 == *security=reality* && $0 == *pbk=* && $0 == *sni=www.microsoft.com* && $0 == *flow=xtls-rprx-vision* ]]' "$link"
-expect "XHTTP: свой SNI, без flow" bash -c '[[ $0 == *sni=www.apple.com* && $0 != *flow=xtls* && $0 == *@127.0.0.1:443?* ]]' "$xlink"
+expect "в REALITY ключ, SNI и flow vision" bash -c '[[ $0 == *security=reality* && $0 == *pbk=* && $0 == *sni=addons.mozilla.org* && $0 == *flow=xtls-rprx-vision* ]]' "$link"
+expect "XHTTP: свой SNI, без flow" bash -c '[[ $0 == *sni=www.samsung.com* && $0 != *flow=xtls* && $0 == *@127.0.0.1:443?* ]]' "$xlink"
 expect "Hysteria2: salamander и закреплённый сертификат" bash -c '[[ $0 == *obfs=salamander* && $0 == *pinSHA256=* && $0 == *@127.0.0.1:443?* ]]' "$hlink"
 expect "лимит 5 ГБ" test "$(field alice totalGB)" = 5368709120
 expect "2 устройства" test "$(field alice limitIp)" = 2

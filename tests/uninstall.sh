@@ -48,6 +48,21 @@ inst --ip 127.0.0.1 >/dev/null
 expect "dave вернулся с тем же UUID – ссылка жива" test "$(uuid_of dave)" = "$dave"
 expect "check после возврата" bash -c 'vpnctl check >/tmp/check.out 2>&1 || { grep -E "✗|Проблем" /tmp/check.out; false; }'
 
+step "Смена SNI REALITY повторной установкой"
+inst --ip 127.0.0.1 --sni dl.google.com >/dev/null
+expect "SNI сохранён в настройках" grep -qx REALITY_SNI=dl.google.com /etc/vpnkit/vpnkit.env
+expect "nginx ведёт dl.google.com в REALITY" grep -q 'dl.google.com vpnkit_reality;' /etc/nginx/vpnkit-stream.conf
+sl=$(vpnctl user link dave --all | grep -m1 '^vless://.*type=tcp' || true)
+expect "в ссылке новый SNI" bash -c '[[ $0 == *sni=dl.google.com* ]]' "$sl"
+/src/tests/link2xray.py "$sl" 10812 >/tmp/client-sni.json
+/opt/3x-ui/current/bin/xray-linux-* run -c /tmp/client-sni.json >/tmp/client-sni.log 2>&1 &
+sni_pid=$!
+expect "трафик через REALITY с новым SNI" bash -c 'for _ in $(seq 20); do
+  [[ $(curl -s -m 10 -o /dev/null -w %{http_code} -x socks5h://127.0.0.1:10812 https://www.google.com/generate_204) == 204 ]] && exit 0; sleep 1; done; exit 1'
+kill "$sni_pid" 2>/dev/null || true
+expect "без флага SNI не откатывается" bash -c \
+  '/src/install.sh ${VPNKIT_OFFLINE:+--offline-dir "$VPNKIT_OFFLINE"} --ip 127.0.0.1 >/dev/null && grep -qx REALITY_SNI=dl.google.com /etc/vpnkit/vpnkit.env'
+
 step "--uninstall --purge: стирается всё"
 inst --uninstall --purge -y
 expect "нет /var/lib/x-ui" test ! -e /var/lib/x-ui

@@ -12,7 +12,11 @@ cleanup() { [[ ${KEEP:-0} == 1 ]] && { echo "Контейнер оставлен
 trap cleanup EXIT
 
 "$ROOT/tests/fetch-deps.sh"
-docker build -q -t "$IMAGE" -f "$ROOT/tests/systemd/Dockerfile" "$ROOT" >/dev/null
+# Docker Hub иногда рвёт соединение при проверке базового образа – до трёх попыток.
+for i in 1 2 3; do
+  docker build -q -t "$IMAGE" -f "$ROOT/tests/systemd/Dockerfile" "$ROOT" >/dev/null && break
+  [[ $i == 3 ]] && exit 1; sleep 10
+done
 
 # systemd в контейнере нужны свой cgroup-namespace, tmpfs для /run и права на
 # пространства имён для ограничений юнита (ProtectSystem, PrivateTmp и т. п.).

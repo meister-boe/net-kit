@@ -5,7 +5,9 @@ IMAGE := vpnkit-test
 # Сквозной тест в чистом Debian: установка, пользователи, трафик, копия.
 test:
 	tests/fetch-deps.sh
-	docker build -q -t $(IMAGE) -f tests/docker/Dockerfile .
+	# Docker Hub иногда рвёт соединение при проверке базового образа – до трёх попыток.
+	for i in 1 2 3; do docker build -q -t $(IMAGE) -f tests/docker/Dockerfile . && break; \
+	  [ $$i = 3 ] && exit 1; sleep 10; done
 	docker run --rm -v $(CURDIR)/tests/.cache:/cache:ro \
 	  -e VPNKIT_OFFLINE=/cache $(IMAGE)
 

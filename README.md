@@ -10,7 +10,7 @@
 
 ```bash
 git clone <ваш репозиторий> vpnkit && cd vpnkit
-./install.sh --ip 203.0.113.10 [--sni www.microsoft.com] [--xhttp-sni www.apple.com] \
+./install.sh --ip 203.0.113.10 [--sni addons.mozilla.org] [--xhttp-sni www.samsung.com] \
              [--mtproto-sni www.cloudflare.com] [--vless-enc] [--no-acme]
 ```
 
@@ -29,8 +29,8 @@ git clone <ваш репозиторий> vpnkit && cd vpnkit
 
 | Протокол | Где | Маскировка |
 |---|---|---|
-| VLESS + REALITY (TCP, flow vision) | `IP:443/tcp` → nginx → `127.0.0.1` | TLS-рукопожатие чужого сайта (`--sni`) |
-| VLESS + XHTTP + REALITY | `IP:443/tcp` → nginx → `127.0.0.1` | второй сайт (`--xhttp-sni`), трафик как HTTP/2 |
+| VLESS + REALITY (TCP, flow vision) | `IP:443/tcp` → nginx → `127.0.0.1` | TLS-рукопожатие чужого сайта (`--sni`, по умолчанию addons.mozilla.org) |
+| VLESS + XHTTP + REALITY | `IP:443/tcp` → nginx → `127.0.0.1` | второй сайт (`--xhttp-sni`, по умолчанию www.samsung.com), трафик как HTTP/2 |
 | Hysteria2 | `IP:443/udp` напрямую | QUIC, обфускация salamander |
 | MTProto для Telegram (`tg://proxy`) | `IP:443/tcp` → nginx → `127.0.0.1` | FakeTLS под `--mtproto-sni` |
 
@@ -45,6 +45,11 @@ XHTTP и Hysteria2 – резерв, если блокируют основно�
 которых REALITY пересылает на сайт маскировки. `--vless-enc` добавляет на XHTTP
 постквантовое шифрование VLESS (ML-KEM-768): его понимают только клиенты на Xray
 25.8+, и включается оно для всех на XHTTP сразу, поэтому оно выключено по умолчанию.
+
+Сайт маскировки лучше брать из той же сети (ASN), что и VPS, и не из списка, на
+который предупреждает сам Xray (`.ru`, `.ir`, `.cn`, apple, icloud, microsoft) –
+установщик и `vpnctl check` об этом напомнят. Сменить SNI на работающем сервере –
+повторный `./install.sh --sni … / --xhttp-sni …`; пользователям – обновить подписку.
 
 MTProto обслуживает отдельный процесс `mtg` из того же архива 3X-UI, тоже от `xui`.
 Он слушает только `127.0.0.1` и принимает proxy_protocol от nginx. Подключение, не
