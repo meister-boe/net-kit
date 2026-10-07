@@ -57,10 +57,21 @@ expect "нет пользователя xui" bash -c '! id xui >/dev/null 2>&1'
 expect "нет /opt/3x-ui" test ! -e /opt/3x-ui
 expect "нет кэша архива" test ! -e /var/cache/vpnkit
 
-step "Установка начисто после purge"
-inst --ip 127.0.0.1 >/dev/null
+step "Установка начисто после purge – с --vless-enc"
+inst --ip 127.0.0.1 --vless-enc >/dev/null
 expect "check после чистой установки" bash -c 'vpnctl check >/tmp/check.out 2>&1 || { grep -E "✗|Проблем" /tmp/check.out; false; }'
 expect "клиентов нет" test "$(vpnctl user list | tail -n +2 | wc -l)" = 0
 expect "dave не вернулся" test "$(uuid_of dave)" = null
+vpnctl user add erin >/dev/null
+xl=$(vpnctl user link erin --all | grep -m1 '^vless://.*type=xhttp' || true)
+expect "XHTTP-ссылка с ML-KEM-768" bash -c '[[ $0 == *encryption=mlkem768x25519plus.* ]]' "$xl"
+/src/tests/link2xray.py "$xl" 10811 >/tmp/client-enc.json
+/opt/3x-ui/current/bin/xray-linux-* run -c /tmp/client-enc.json >/tmp/client-enc.log 2>&1 &
+enc_pid=$!
+expect "трафик через XHTTP + ML-KEM" bash -c 'for _ in $(seq 20); do
+  [[ $(curl -s -m 10 -o /dev/null -w %{http_code} -x socks5h://127.0.0.1:10811 https://www.google.com/generate_204) == 204 ]] && exit 0; sleep 1; done; exit 1'
+kill "$enc_pid" 2>/dev/null || true
+expect "ML-KEM остаётся при повторной установке без флага" bash -c \
+  '/src/install.sh ${VPNKIT_OFFLINE:+--offline-dir "$VPNKIT_OFFLINE"} --ip 127.0.0.1 >/dev/null && grep -qx VLESS_ENC=yes /etc/vpnkit/vpnkit.env'
 
 printf '\n\033[32m\033[1mУдаление: пройдено %d\033[0m\n' "$PASS"

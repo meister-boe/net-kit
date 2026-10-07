@@ -59,9 +59,25 @@ api() {
   jq -c '.obj' <<<"$out"
 }
 
+# short_ids – JSON-массив из четырёх shortId REALITY разной длины (hex, 4–16 знаков):
+# панель выдаёт в ссылках случайный из них, и у клиентов нет одного общего значения.
+short_ids() {
+  jq -nc --arg a "$(openssl rand -hex 2)" --arg b "$(openssl rand -hex 4)" \
+    --arg c "$(openssl rand -hex 6)" --arg d "$(openssl rand -hex 8)" '[$a, $b, $c, $d]'
+}
+
+# REALITY_HARDEN – jq-функция защиты REALITY от зондирования для realitySettings:
+#  maxTimediff (мс) – отказ при сдвиге времени клиента больше 90 с (повтор записанного
+#    рукопожатия); с запасом на телефоны с неточными часами;
+#  limitFallback* – не-клиентов REALITY пересылает на сайт маскировки: после 1 МБ
+#    скорость режется до 64 КБ/с, сервер не годится как бесплатный прокси к сайту.
+REALITY_HARDEN='def harden: .maxTimediff = 90000
+  | .limitFallbackUpload = {afterBytes: 1048576, bytesPerSec: 65536, burstBytesPerSec: 131072}
+  | .limitFallbackDownload = {afterBytes: 1048576, bytesPerSec: 65536, burstBytesPerSec: 131072};'
+
 VPNKIT_ENV=${VPNKIT_ENV:-/etc/vpnkit/vpnkit.env}
 VPNKIT_KEYS=(PANEL_PORT PANEL_PATH PANEL_USER PANEL_PASS API_TOKEN PUBLIC_IP REALITY_SNI XRAY_PORT INBOUND_ID
   SUB_PORT SUB_PATH SITE_PORT ACME NGINX_DEFAULT_OFF XHTTP_ID XHTTP_PORT XHTTP_SNI XHTTP_PATH HY2_ID HY2_OBFS
-  MTP_ID MTP_PORT MTP_SNI)
+  MTP_ID MTP_PORT MTP_SNI VLESS_ENC)
 VPNKIT_TLS=/etc/vpnkit/tls
 VPNKIT_LEGO=/etc/vpnkit/lego

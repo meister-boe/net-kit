@@ -31,6 +31,12 @@ expect "порт 80 – приманка, не страница nginx" bash -c '
 expect "443 по IP – приманка" bash -c 'curl -sk https://127.0.0.1/ | grep -q "Coming soon"'
 expect "сертификат самоподписанный на IP (частный адрес)" bash -c 'vpnctl cert | grep -q "issuer=CN *= *127.0.0.1"'
 expect "cert renew без ACME ничего не ломает" vpnctl cert renew
+inb() { bash -c '. /opt/vpnkit/lib/common.sh; read_env "$VPNKIT_ENV" "${VPNKIT_KEYS[@]}"; api GET "inbounds/get/${!1}"' _ "$1"; }
+for k in INBOUND_ID XHTTP_ID; do
+  expect "$k: защита REALITY (maxTimediff, limitFallback) и 4 shortId" bash -c 'jq -e "(.streamSettings | if type == \"string\" then fromjson else . end).realitySettings
+    | .maxTimediff == 90000 and .limitFallbackDownload.bytesPerSec == 65536 and (.shortIds | length) == 4" >/dev/null' <<<"$(inb $k)"
+done
+expect "без --vless-enc на XHTTP нет ML-KEM" bash -c 'vpnctl user add probe >/dev/null && ! vpnctl user link probe --all | grep -q "encryption=mlkem"; vpnctl user del probe -y >/dev/null'
 
 step "Пользователь"
 vpnctl user add alice --gb 5 --days 30 --devices 2 | tee /tmp/add.out
@@ -83,6 +89,20 @@ expect "REALITY: nginx:443 → Xray" eventually 20 passes 10808
 expect "XHTTP: nginx:443 по второму SNI → Xray" eventually 20 passes 10809
 expect "Hysteria2: UDP 443, salamander" eventually 20 passes 10810
 kill "$x_pid" "$h_pid" 2>/dev/null || true
+
+step "Ротация ключей REALITY"
+uuid_before=$(field alice uuid)
+pbk_before=$(sed -n 's/.*[?&]pbk=\([^&#]*\).*/\1/p' <<<"$link")
+vpnctl rotate -y
+vpnctl user link alice --all >/tmp/links2.out
+link2=$(grep -m1 '^vless://.*type=tcp' /tmp/links2.out)
+expect "в ссылке новый pbk" bash -c '[[ $0 != *"pbk=$1"* ]]' "$link2" "$pbk_before"
+expect "UUID пользователя прежний" test "$(field alice uuid)" = "$uuid_before"
+expect "старый ключ больше не пускает" eventually 20 bash -c '[[ $(curl -s -m 5 -o /dev/null -w %{http_code} -x socks5h://127.0.0.1:10808 https://www.google.com/generate_204) != 204 ]]'
+kill "$client_pid" 2>/dev/null || true
+client_pid=$(client "$link2" 10808)
+expect "новый ключ пускает" eventually 20 passes 10808
+link=$link2
 
 # Без клиента Telegram проверяем цепочку так: обычный TLS с SNI FakeTLS-домена через
 # nginx:443 попадает в mtg, тот не узнаёт клиента и прозрачно ведёт на настоящий сайт –

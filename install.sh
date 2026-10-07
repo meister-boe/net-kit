@@ -3,12 +3,16 @@
 # VLESS+REALITY на 127.0.0.1 и nginx на 443, который пропускает к нему трафик.
 #
 #   sudo ./install.sh [--ip ПУБЛИЧНЫЙ_IP] [--sni www.microsoft.com] [--xhttp-sni www.apple.com]
-#                     [--mtproto-sni www.cloudflare.com]
+#                     [--mtproto-sni www.cloudflare.com] [--vless-enc]
 #                     [--no-acme] [--offline-dir КАТАЛОГ]
 #
 # Подключения: VLESS+REALITY (TCP) и VLESS+XHTTP+REALITY за nginx на 443 по разным SNI,
 # Hysteria2 с обфускацией salamander на UDP 443 и MTProto для Telegram (FakeTLS) за тем же
 # nginx по своему SNI. Всё – в одной подписке.
+#
+# --vless-enc включает поверх XHTTP постквантовое шифрование VLESS (ML-KEM-768). Его
+# понимают только клиенты на Xray 25.8+, а включается оно сразу для всех на XHTTP –
+# поэтому выключено по умолчанию. Однажды включённое остаётся при повторной установке.
 #   sudo ./install.sh --uninstall [--purge] [-y]
 #
 # --uninstall убирает службу, /opt/3x-ui, /opt/vpnkit и правило nginx, но оставляет
@@ -50,13 +54,14 @@ XUI_ENVS=(XUI_DB_FOLDER=$XUI_HOME XUI_BIN_FOLDER=$XUI_HOME/bin XUI_LOG_FOLDER=$X
 
 # ---------- параметры ----------
 
-ARG_IP="" ARG_SNI="www.microsoft.com" ARG_XHTTP_SNI="www.apple.com" ARG_MTP_SNI="www.cloudflare.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
+ARG_VLESS_ENC=no ARG_IP="" ARG_SNI="www.microsoft.com" ARG_XHTTP_SNI="www.apple.com" ARG_MTP_SNI="www.cloudflare.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
 while [[ $# -gt 0 ]]; do
   case $1 in
     --ip) ARG_IP=${2-}; shift 2 ;;
     --sni) ARG_SNI=${2-}; shift 2 ;;
     --xhttp-sni) ARG_XHTTP_SNI=${2-}; shift 2 ;;
     --mtproto-sni) ARG_MTP_SNI=${2-}; shift 2 ;;
+    --vless-enc) ARG_VLESS_ENC=yes; shift ;;
     --offline-dir) ARG_OFFLINE=${2-}; shift 2 ;;
     --no-acme) NO_ACME=yes; shift ;;
     --uninstall) MODE=uninstall; shift ;;
@@ -193,11 +198,15 @@ if [[ $MODE == uninstall ]]; then uninstall; exit 0; fi
 
 # ---------- пакеты и пользователь ----------
 
-say "Пакеты: nginx со stream, curl, jq, openssl, qrencode, age, sqlite3"
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq --no-install-recommends ca-certificates curl jq openssl iproute2 \
-  nginx libnginx-mod-stream qrencode age sqlite3 >/dev/null
+PKGS=(ca-certificates curl jq openssl iproute2 nginx libnginx-mod-stream qrencode age sqlite3)
+# Пакеты уже стоят (повторная установка) – apt не трогаем: быстрее и без зеркал.
+if dpkg-query -W -f='${Status}\n' "${PKGS[@]}" 2>/dev/null | grep -vqx 'install ok installed' ||
+   (( $(dpkg-query -W -f='${Status}\n' "${PKGS[@]}" 2>/dev/null | wc -l) < ${#PKGS[@]} )); then
+  say "Пакеты: nginx со stream, curl, jq, openssl, qrencode, age, sqlite3"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends "${PKGS[@]}" >/dev/null
+fi
 
 id xui >/dev/null 2>&1 || useradd --system --home-dir "$XUI_HOME" --no-create-home --shell /usr/sbin/nologin xui
 install -d -o xui -g xui -m 750 "$XUI_HOME" "$XUI_HOME/bin" "$XUI_LOG"
@@ -271,6 +280,8 @@ XHTTP_PATH=${XHTTP_PATH:-$(rand_alnum 12)}
 HY2_OBFS=${HY2_OBFS:-$(rand_alnum 24)}
 MTP_PORT=${MTP_PORT:-$(rand_port)}
 MTP_SNI=${MTP_SNI:-$ARG_MTP_SNI}
+[[ $ARG_VLESS_ENC == yes ]] && VLESS_ENC=yes
+VLESS_ENC=${VLESS_ENC:-no}
 NGINX_DEFAULT_OFF=${NGINX_DEFAULT_OFF:-no}
 if [[ -n $ARG_IP ]]; then
   PUBLIC_IP=$ARG_IP
@@ -380,9 +391,8 @@ if [[ -n ${INBOUND_ID-} ]] && api GET "inbounds/get/$INBOUND_ID" >/dev/null 2>&1
   say "Подключение #$INBOUND_ID уже есть"
 else
   keys=$(api GET server/getNewX25519Cert)
-  short_id=$(openssl rand -hex 8)
   body=$(jq -nc --arg ip "$PUBLIC_IP" --arg sni "$REALITY_SNI" --argjson port "$XRAY_PORT" \
-    --arg priv "$(jq -r '.privateKey' <<<"$keys")" --arg pub "$(jq -r '.publicKey' <<<"$keys")" --arg sid "$short_id" '{
+    --arg priv "$(jq -r '.privateKey' <<<"$keys")" --arg pub "$(jq -r '.publicKey' <<<"$keys")" --argjson sids "$(short_ids)" '{
     enable: true, remark: "vless-reality", listen: "127.0.0.1", port: $port, protocol: "vless",
     expiryTime: 0, total: 0,
     settings: {clients: [], decryption: "none", fallbacks: []},
@@ -392,7 +402,7 @@ else
       security: "reality",
       externalProxy: [{forceTls: "same", dest: $ip, port: 443, remark: ""}],
       realitySettings: {show: false, xver: 0, target: ($sni + ":443"), serverNames: [$sni],
-        privateKey: $priv, shortIds: [$sid],
+        privateKey: $priv, shortIds: $sids,
         settings: {publicKey: $pub, fingerprint: "chrome", spiderX: ""}}
     },
     sniffing: {enabled: true, destOverride: ["http", "tls", "quic"]}
@@ -410,7 +420,7 @@ if [[ -n ${XHTTP_ID-} ]] && api GET "inbounds/get/$XHTTP_ID" >/dev/null 2>&1; th
 else
   keys=$(api GET server/getNewX25519Cert)
   body=$(jq -nc --arg ip "$PUBLIC_IP" --arg sni "$XHTTP_SNI" --argjson port "$XHTTP_PORT" --arg path "/$XHTTP_PATH" \
-    --arg priv "$(jq -r '.privateKey' <<<"$keys")" --arg pub "$(jq -r '.publicKey' <<<"$keys")" --arg sid "$(openssl rand -hex 8)" '{
+    --arg priv "$(jq -r '.privateKey' <<<"$keys")" --arg pub "$(jq -r '.publicKey' <<<"$keys")" --argjson sids "$(short_ids)" '{
     enable: true, remark: "vless-xhttp", listen: "127.0.0.1", port: $port, protocol: "vless",
     expiryTime: 0, total: 0,
     settings: {clients: [], decryption: "none", encryption: "none"},
@@ -420,7 +430,7 @@ else
       sockopt: {acceptProxyProtocol: true},
       externalProxy: [{forceTls: "same", dest: $ip, port: 443, remark: ""}],
       realitySettings: {show: false, xver: 0, target: ($sni + ":443"), serverNames: [$sni],
-        privateKey: $priv, shortIds: [$sid],
+        privateKey: $priv, shortIds: $sids,
         settings: {publicKey: $pub, fingerprint: "chrome", spiderX: ""}}
     },
     sniffing: {enabled: true, destOverride: ["http", "tls", "quic"]}
@@ -456,6 +466,31 @@ else
   write_env "$VPNKIT_ENV" "${VPNKIT_KEYS[@]}"
   say "Создано подключение Hysteria2 #$HY2_ID (UDP 443, обфускация salamander)"
 fi
+
+# ---------- защита от DPI ----------
+
+# Идемпотентно: на новых и на старых установках доводит подключения до нужного вида.
+# harden_inbound ID – защита REALITY; на XHTTP при VLESS_ENC=yes ещё и ML-KEM.
+harden_inbound() {
+  local id=$1 inb new enc="null"
+  inb=$(api GET "inbounds/get/$id")
+  if [[ $id == "$XHTTP_ID" && $VLESS_ENC == yes ]] &&
+     [[ $(jq -r '(.settings | if type == "string" then fromjson else . end).decryption // "none"' <<<"$inb") == none ]]; then
+    enc=$(api GET server/getNewVlessEnc | jq -c '.auths[] | select(.id == "mlkem768") | {decryption, encryption}')
+    [[ $enc != "" && $enc != null ]] || die "Панель не выдала ключи ML-KEM-768"
+    warn "Включаю ML-KEM на XHTTP: пользователям, у кого он уже был, нужно обновить подписку"
+  fi
+  new=$(jq -c --argjson enc "$enc" "$REALITY_HARDEN"'
+    def s(f): if type == "string" then (fromjson | f | tojson) else f end;
+    .streamSettings |= s(.realitySettings |= harden)
+    | if $enc != null then .settings |= s(.decryption = $enc.decryption | .encryption = $enc.encryption) else . end' <<<"$inb")
+  if [[ $(jq -S . <<<"$new") != $(jq -S . <<<"$inb") ]]; then
+    api POST "inbounds/update/$id" "$new" >/dev/null
+    say "Подключение #$id: защита REALITY$( [[ $enc != null ]] && echo " и ML-KEM-768")"
+  fi
+}
+harden_inbound "$INBOUND_ID"
+harden_inbound "$XHTTP_ID"
 
 # Закрепить сертификат в ссылках Hysteria2 (для самоподписанного) и перезапустить Xray.
 /usr/local/sbin/vpnctl cert sync >/dev/null

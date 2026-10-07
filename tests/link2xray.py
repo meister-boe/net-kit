@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """link2xray.py ССЫЛКА ПОРТ – печатает конфиг клиента Xray с SOCKS на 127.0.0.1:ПОРТ.
 
-Понимает ссылки, которые выдаёт vpnkit: vless:// (REALITY поверх TCP или XHTTP)
+Понимает ссылки, которые выдаёт vpnkit: vless:// (REALITY поверх TCP или XHTTP,
+в том числе с шифрованием VLESS ML-KEM)
 и hysteria2:// (TLS с закреплённым сертификатом и обфускацией salamander).
 Используется только в тестах, чтобы пропустить настоящий трафик по каждой ссылке.
 """
@@ -20,7 +21,8 @@ if p.scheme == "vless":
     if stream["network"] == "xhttp":
         stream["xhttpSettings"] = {"path": q.get("path", "/"), "mode": q.get("mode", "auto")}
     outbound = {"protocol": "vless", "settings": {"vnext": [{"address": p.hostname, "port": p.port,
-                "users": [{"id": p.username, "encryption": "none", "flow": q.get("flow", "")}]}]},
+                "users": [{"id": p.username, "encryption": q.get("encryption", "none"),
+                "flow": q.get("flow", "")}]}]},
                 "streamSettings": stream}
 elif p.scheme == "hysteria2":
     tls = {"serverName": q.get("sni", p.hostname), "alpn": q.get("alpn", "h3").split(",")}

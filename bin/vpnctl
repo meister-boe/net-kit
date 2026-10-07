@@ -6,6 +6,7 @@
 #   vpnctl user off имя | on имя | del имя [-y]
 #   vpnctl check
 #   vpnctl cert [renew [--now] | sync]
+#   vpnctl rotate [-y]
 #   vpnctl backup [--recipient age1...]
 #   vpnctl version
 #
@@ -248,6 +249,33 @@ cmd_cert() {
   esac
 }
 
+# ---------- ротация ключей REALITY ----------
+
+# Новые ключи x25519 и shortId для REALITY и XHTTP. UUID пользователей и ссылка
+# на подписку не меняются, но приложениям нужно обновить подписку: старые pbk/sid
+# перестают подходить сразу после перезапуска Xray.
+cmd_rotate() {
+  local ans="" id keys inb
+  if [[ ${1-} != -y ]]; then
+    [[ -t 0 ]] || die "Без терминала ротация только с -y"
+    echo "Ключи REALITY сменятся – все пользователи должны обновить подписку в приложении."
+    read -rp "Продолжить? [y/N] " ans
+    [[ $ans =~ ^[yYдД]$ ]] || { echo "Отменено."; return; }
+  fi
+  for id in "$INBOUND_ID" ${XHTTP_ID:+"$XHTTP_ID"}; do
+    keys=$(api GET server/getNewX25519Cert)
+    inb=$(api GET "inbounds/get/$id")
+    inb=$(jq -c --arg priv "$(jq -r '.privateKey' <<<"$keys")" --arg pub "$(jq -r '.publicKey' <<<"$keys")" \
+        --argjson sids "$(short_ids)" '
+      def rot: .realitySettings.privateKey = $priv | .realitySettings.settings.publicKey = $pub
+        | .realitySettings.shortIds = $sids;
+      .streamSettings |= (if type == "string" then (fromjson | rot | tojson) else rot end)' <<<"$inb")
+    api POST "inbounds/update/$id" "$inb" >/dev/null
+  done
+  api POST server/restartXrayService >/dev/null
+  say "Ключи REALITY обновлены. Пользователям – обновить подписку (ссылка прежняя)."
+}
+
 # ---------- проверка ----------
 
 BAD=0
@@ -434,6 +462,7 @@ case $key in
   "user del") shift 2; cmd_del "$@" ;;
   "check "*) cmd_check ;;
   "cert "*) shift; cmd_cert "$@" ;;
+  "rotate "*) shift; cmd_rotate "$@" ;;
   "backup "*) shift; cmd_backup "$@" ;;
   "version "*) cmd_version ;;
   *) usage ;;

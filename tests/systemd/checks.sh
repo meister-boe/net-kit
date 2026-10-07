@@ -28,7 +28,11 @@ if [[ $phase == main ]]; then
   expect "процесс панели от xui" test "$(ps -o user= -p "$(prop MainPID)" | tr -d ' ')" = xui
   expect "панель не может писать в /opt" \
     bash -c "nsenter -t $(prop MainPID) -m -- runuser -u xui -- touch /opt/3x-ui/probe 2>/dev/null; ! test -e /opt/3x-ui/probe"
-  expect "в журнале нет ошибок запуска" bash -c '! journalctl -u x-ui --no-pager -p err -q | grep -q .'
+  # Исключение одно и точное: Xray пишет это как ERROR, когда закрывает слушающий сокет
+  # XHTTP при перезапуске или горячей замене подключения (cert sync, harden, rotate) –
+  # это не сбой. Любая другая ошибка в журнале роняет тест.
+  expect "в журнале нет ошибок (кроме закрытия сокета XHTTP при перезапуске)" bash -c \
+    '! journalctl -u x-ui --no-pager -p err -q | grep -v "failed to serve HTTP for XHTTP > accept tcp .*: use of closed network connection" | grep -q .'
 
   printf '\n\033[1m--- systemd: перезапуск службы\033[0m\n'
   systemctl restart x-ui
