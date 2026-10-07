@@ -157,7 +157,11 @@ expect "alice удалена" test "$(field alice email)" = null
 
 step "Повторная установка"
 inb=$(grep '^INBOUND_ID=' /etc/vpnkit/vpnkit.env)
-inst --ip 127.0.0.1 >/dev/null
+xray_pid() { pgrep -u xui -f '^/var/lib/x-ui/bin/xray-linux' | head -1; }
+pid_before=$(xray_pid)
+inst --ip 127.0.0.1 >/tmp/reinstall.out
+expect "повторная установка не перезапускает Xray (PID $pid_before)" test "$(xray_pid)" = "$pid_before"
+expect "повторная установка не переписывает подключения" bash -c '! grep -q "защита REALITY" /tmp/reinstall.out'
 expect "подключение не задвоилось" test "$(grep '^INBOUND_ID=' /etc/vpnkit/vpnkit.env)" = "$inb"
 expect "check после повтора" bash -c 'vpnctl check >/tmp/check.out 2>&1 || { grep -E "✗|Проблем" /tmp/check.out; false; }'
 

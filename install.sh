@@ -227,7 +227,10 @@ if [[ ! -x $dest/x-ui ]]; then
   mv "$tmp/x-ui" "$dest"
   chown -R root:root "$dest"
 fi
+# Сменилась версия – панель потом перезапускается; иначе повторная установка её не трогает.
+old_current=$(readlink "$OPT_XUI/current" 2>/dev/null || true)
 ln -sfn "$dest" "$OPT_XUI/current"
+XUI_CHANGED=0; [[ $old_current == "$dest" ]] || XUI_CHANGED=1
 say "3X-UI $XUI_VERSION: $dest"
 
 lego_dest="$OPT_LEGO/$LEGO_VERSION"
@@ -328,7 +331,7 @@ install -o root -g xui -m 640 "$VPNKIT_TLS/privkey.pem" "$XUI_HOME/tls/privkey.p
 
 # ---------- служба x-ui ----------
 
-cat >/etc/systemd/system/x-ui.service <<UNIT
+cat >"$tmp/x-ui.service" <<UNIT
 [Unit]
 Description=3X-UI panel (vpnkit)
 After=network-online.target
@@ -376,8 +379,20 @@ start_xui() {
   fi
   wait_port "$PANEL_PORT" 30 || die "Панель не поднялась на 127.0.0.1:$PANEL_PORT (лог: $XUI_LOG)"
 }
-say "Запускаю панель от пользователя xui на 127.0.0.1:$PANEL_PORT"
-start_xui
+if ! cmp -s "$tmp/x-ui.service" /etc/systemd/system/x-ui.service; then
+  install -m 644 "$tmp/x-ui.service" /etc/systemd/system/x-ui.service; XUI_CHANGED=1
+fi
+xui_running() {
+  if has_systemd; then systemctl is-active -q x-ui; else pgrep -u xui -f "^$OPT_XUI/current/x-ui" >/dev/null; fi
+}
+# Перезапуск панели перезапускает и Xray – у клиентов рвутся соединения. Только по делу.
+if [[ $XUI_CHANGED == 1 ]] || ! xui_running; then
+  say "Запускаю панель от пользователя xui на 127.0.0.1:$PANEL_PORT"
+  start_xui
+else
+  say "Панель уже работает, версия и юнит прежние – без перезапуска"
+  if has_systemd; then systemctl enable -q x-ui; fi
+fi
 
 # Встроенная подписка 3X-UI: только loopback (по умолчанию она слушает все
 # интерфейсы на 2096), свой порт и секретный путь; снаружи – через nginx по HTTPS.
@@ -385,7 +400,7 @@ all=$(api POST setting/all)
 want=$(jq -c --argjson port "$SUB_PORT" --arg path "/$SUB_PATH/" --arg uri "https://$PUBLIC_IP/$SUB_PATH/" \
   '.subEnable = true | .subListen = "127.0.0.1" | .subPort = $port | .subPath = $path | .subURI = $uri
    | .subCertFile = "" | .subKeyFile = ""' <<<"$all")
-if [[ $(jq -S . <<<"$want") != $(jq -S . <<<"$all") ]]; then
+if ! json_eq "$want" "$all"; then
   api POST setting/update "$want" >/dev/null
   say "Подписка 3X-UI: 127.0.0.1:$SUB_PORT, наружу https://$PUBLIC_IP/…"
   start_xui
@@ -491,7 +506,7 @@ harden_inbound() {
     def s(f): if type == "string" then (fromjson | f | tojson) else f end;
     .streamSettings |= s(.realitySettings |= (harden | .serverNames = [$sni] | .target = ($sni + ":443")))
     | if $enc != null then .settings |= s(.decryption = $enc.decryption | .encryption = $enc.encryption) else . end' <<<"$inb")
-  if [[ $(jq -S . <<<"$new") != $(jq -S . <<<"$inb") ]]; then
+  if ! json_eq "$new" "$inb"; then
     api POST "inbounds/update/$id" "$new" >/dev/null
     say "Подключение #$id: защита REALITY, цель $sni$( [[ $enc != null ]] && echo ", ML-KEM-768")"
     if [[ -n $ARG_SNI$ARG_XHTTP_SNI ]]; then warn "Если SNI сменился – пользователям нужно обновить подписку"; fi

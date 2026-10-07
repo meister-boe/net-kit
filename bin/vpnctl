@@ -263,21 +263,29 @@ cmd_cert() {
     sync)
       # Копия сертификата для Xray (Hysteria2) и закрепление в ссылках: самоподписанный
       # клиент проверяет по SHA256, доверенный – обычной цепочкой (хэш меняется при
-      # каждом продлении, закреплять его нельзя). Затем Xray перечитывает сертификат.
+      # каждом продлении, закреплять его нельзя). Всё – только при изменениях: перезапуск
+      # Xray рвёт соединения клиентов, и повторный install.sh не должен его вызывать.
+      local changed=0 f pin="[]" inb new
       install -d -o root -g xui -m 750 /var/lib/x-ui/tls
-      install -o root -g xui -m 640 "$VPNKIT_TLS/fullchain.pem" /var/lib/x-ui/tls/fullchain.pem
-      install -o root -g xui -m 640 "$VPNKIT_TLS/privkey.pem" /var/lib/x-ui/tls/privkey.pem
+      for f in fullchain.pem privkey.pem; do
+        if ! cmp -s "$VPNKIT_TLS/$f" "/var/lib/x-ui/tls/$f"; then
+          install -o root -g xui -m 640 "$VPNKIT_TLS/$f" "/var/lib/x-ui/tls/$f"; changed=1
+        fi
+      done
       if [[ -n ${HY2_ID-} ]]; then
-        local pin="[]" inb
         cert_trusted || pin=$(jq -nc --arg h "$(openssl x509 -in "$VPNKIT_TLS/fullchain.pem" -outform der | sha256sum | cut -d' ' -f1)" '[$h]')
         inb=$(api GET "inbounds/get/$HY2_ID")
-        inb=$(jq -c --argjson pin "$pin" '.streamSettings |= (if type == "string"
+        new=$(jq -c --argjson pin "$pin" '.streamSettings |= (if type == "string"
             then (fromjson | .tlsSettings.settings.pinnedPeerCertSha256 = $pin | tojson)
             else (.tlsSettings.settings.pinnedPeerCertSha256 = $pin) end)' <<<"$inb")
-        api POST "inbounds/update/$HY2_ID" "$inb" >/dev/null
+        if ! json_eq "$new" "$inb"; then api POST "inbounds/update/$HY2_ID" "$new" >/dev/null; changed=1; fi
       fi
-      api POST server/restartXrayService >/dev/null
-      say "Сертификат передан Xray" ;;
+      if ((changed)); then
+        api POST server/restartXrayService >/dev/null
+        say "Сертификат передан Xray"
+      else
+        note "сертификат у Xray актуален – перезапуск не нужен"
+      fi ;;
     deploy)
       # Вызывается lego после выпуска или продления.
       install -m 644 "$VPNKIT_LEGO/certificates/vpnkit.crt" "$VPNKIT_TLS/fullchain.pem.new"
