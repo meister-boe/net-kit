@@ -1,2 +1,3 @@
 .claude/
 tests/.cache/
+__pycache__/
