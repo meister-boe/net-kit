@@ -48,6 +48,13 @@ expect "подписка отвечает через 443 и содержит vle
 expect "чужой путь подписки – 404" bash -c '[[ $(curl -sk -o /dev/null -w "%{http_code}" "${0%/*}x/${0##*/}") == 404 ]]' "$sub"
 expect "чужой subId – не 200" bash -c '[[ $(curl -sk -o /dev/null -w "%{http_code}" "${0%/*}/nosuchid") != 200 ]]' "$sub"
 vpnctl user link alice --all >/tmp/links.out
+expect "--qr png: PNG с правами 600" bash -c 'vpnctl user link alice --qr png /tmp/q.png >/dev/null &&
+  [[ $(head -c 4 /tmp/q.png | od -An -tx1 | tr -d " \n") == 89504e47 && $(stat -c %a /tmp/q.png) == 600 ]]'
+expect "--all --qr png: отдельный QR для Telegram" bash -c 'vpnctl user link alice --all --qr=png /tmp/q2.png >/dev/null && test -s /tmp/q2-telegram.png'
+expect "--qr dark рисует блоками" bash -c 'vpnctl user link alice --qr dark | LC_ALL=C.UTF-8 grep -q "[█▀▄]"'
+expect "--qr none без QR" bash -c '! vpnctl user link alice --qr none | LC_ALL=C.UTF-8 grep -q "[█▀▄]"'
+expect "неверный вид QR отклоняется" bash -c '! vpnctl user link alice --qr neon 2>/dev/null'
+expect "VPNKIT_QR=none для user add" bash -c '! VPNKIT_QR=none vpnctl user add qrtest | LC_ALL=C.UTF-8 grep -q "[█▀▄]"; vpnctl user del qrtest -y >/dev/null'
 link=$(grep -m1 '^vless://.*type=tcp' /tmp/links.out || true)
 xlink=$(grep -m1 '^vless://.*type=xhttp' /tmp/links.out || true)
 hlink=$(grep -m1 '^hysteria2://' /tmp/links.out || true)

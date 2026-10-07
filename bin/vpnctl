@@ -2,7 +2,10 @@
 # vpnctl – пользователи, проверка и резервная копия сервера vpnkit (3X-UI, VLESS+REALITY).
 #
 #   vpnctl user add имя [--gb 50] [--days 30] [--devices 3]
-#   vpnctl user list | link имя [--all] | limit имя [--gb N] [--days N] [--devices N]
+#   vpnctl user list | limit имя [--gb N] [--days N] [--devices N]
+#   vpnctl user link имя [--all] [--qr ansi|dark|light|png ФАЙЛ|none]
+#     --qr dark – для тёмной темы терминала, png – картинка (права 600, в ней секрет);
+#     для user add вид задаёт переменная VPNKIT_QR (например, VPNKIT_QR=dark)
 #   vpnctl user off имя | on имя | del имя [-y]
 #   vpnctl check
 #   vpnctl cert [renew [--now] | sync]
@@ -75,6 +78,31 @@ parse_limits() { # аргументы → глобальные L_GB L_DAYS L_DEV
 
 sub_url() { echo "https://$PUBLIC_IP/$SUB_PATH/$1"; }
 
+# Вид QR: ansi – цветной (по умолчанию), dark – перевёрнутый для тёмной темы терминала,
+# light – для светлой, png – файл QR_FILE, none – без QR.
+QR_MODE=${VPNKIT_QR:-ansi}; QR_FILE=""
+check_qr() {
+  case $QR_MODE in
+    ansi|dark|light|none) ;;
+    png) [[ -n $QR_FILE && ! -d $QR_FILE ]] || die "--qr png: укажите файл, например --qr png ~/vpn-qr.png" ;;
+    *) die "--qr: ansi, dark, light, png ФАЙЛ или none" ;;
+  esac
+}
+qr() { # текст [имя-для-второго-файла]
+  command -v qrencode >/dev/null || return 0
+  case $QR_MODE in
+    ansi) qrencode -t ANSIUTF8 -m 1 "$1" ;;
+    dark) qrencode -t UTF8i -m 2 "$1" ;;
+    light) qrencode -t UTF8 -m 2 "$1" ;;
+    png)
+      local f=$QR_FILE
+      [[ -n ${2-} ]] && f="${QR_FILE%.png}-$2.png"
+      (umask 077; qrencode -s 10 -m 4 -o "$f" "$1")
+      echo "QR: $f – в нём ссылка-секрет, удалите после сканирования" ;;
+  esac
+  return 0
+}
+
 show_link() { # имя [--all]
   local sid url links
   sid=$(client "$1" | jq -r '.subId // empty' | clean)
@@ -86,13 +114,13 @@ show_link() { # имя [--all]
   echo
   echo "$url"
   echo
-  command -v qrencode >/dev/null && qrencode -t ANSIUTF8 -m 1 "$url"
+  qr "$url"
   links=$(api GET "clients/links/$1" | jq -r '.[]' | clean)
   local tg; tg=$(grep -m1 '^tg://' <<<"$links" || true)
   if [[ -n $tg ]]; then
     echo "Telegram – прокси MTProto, откройте ссылку на телефоне или отсканируйте QR:"
     echo; echo "$tg"; echo
-    [[ ${2-} == --all ]] && command -v qrencode >/dev/null && qrencode -t ANSIUTF8 -m 1 "$tg"
+    if [[ ${2-} == --all ]]; then qr "$tg" telegram; fi
   fi
   if [[ ${2-} == --all ]]; then
     echo "Отдельные ссылки:"; echo; grep -v '^tg://' <<<"$links"; echo
@@ -108,6 +136,7 @@ show_link() { # имя [--all]
 cmd_add() {
   local name=${1-}; valid_name "$name"; shift
   parse_limits "$@"
+  check_qr
   [[ -z $(client "$name") ]] || die "Пользователь $name уже есть: vpnctl user link $name"
   local body
   body=$(jq -nc --arg e "$name" --arg s "$(openssl rand -hex 12)" --arg f "$FLOW" \
@@ -119,7 +148,20 @@ cmd_add() {
   show_link "$name"
 }
 
-cmd_link() { valid_name "${1-}"; need_client "$1"; show_link "$1" "${2-}"; }
+cmd_link() {
+  local name=${1-} all=""; valid_name "$name"; shift
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --all) all=--all; shift ;;
+      --qr=*) QR_MODE=${1#*=}; shift ;;
+      --qr) QR_MODE=${2-}; shift $(( $# > 1 ? 2 : 1 )) ;;
+      *) if [[ $QR_MODE == png && -z $QR_FILE ]]; then QR_FILE=$1; shift; else die "Неизвестный параметр: $1"; fi ;;
+    esac
+  done
+  check_qr
+  need_client "$name"
+  show_link "$name" "$all"
+}
 
 cmd_list() {
   local now; now=$(($(date +%s) * 1000))
@@ -460,7 +502,7 @@ key="${1-} ${2-}"; key=${key,,}
 case $key in
   "user add") shift 2; cmd_add "$@" ;;
   "user list") cmd_list ;;
-  "user link") cmd_link "${3-}" "${4-}" ;;
+  "user link") shift 2; cmd_link "$@" ;;
   "user limit") shift 2; cmd_limit "$@" ;;
   "user off") cmd_toggle "${3-}" false ;;
   "user on") cmd_toggle "${3-}" true ;;
