@@ -83,9 +83,11 @@ via() { curl -s -m 20 -o /dev/null -w '%{http_code}' -x "socks5h://127.0.0.1:$1"
 # Панель применяет конфиг асинхронно (после add Xray может перезапуститься) – ждём до 20 с.
 eventually() { local t=$1; shift; for _ in $(seq "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 passes() { [[ $(via "$1") == 204 ]]; }
+# Бинарник клиента – тот же Xray из установленного 3X-UI (amd64 или arm64).
+XRAY=$(find /opt/3x-ui/current/bin -name 'xray-linux-*' | head -1)
 client() { # ссылка порт – поднимает клиента Xray, печатает pid
   /src/tests/link2xray.py "$1" "$2" >"/tmp/client-$2.json"
-  /opt/3x-ui/current/bin/xray-linux-* run -c "/tmp/client-$2.json" >"/tmp/client-$2.log" 2>&1 &
+  "$XRAY" run -c "/tmp/client-$2.json" >"/tmp/client-$2.log" 2>&1 &
   echo $!
 }
 

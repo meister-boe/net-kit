@@ -386,8 +386,13 @@ cmd_check() {
   # Наружу должны слушать только nginx (80, 443) и sshd – любой другой порт на
   # не-loopback адресе это утечка (так однажды открылась подписка 3X-UI на 2096).
   local extra
-  extra=$(ss -Hltunp | awk '$5 !~ /^(127\.0\.0\.1|\[::1\]):/ && $0 !~ /"sshd/ {
-      n = split($5, a, ":"); p = a[n]; if (!(p == 443 || ($1 == "tcp" && p == 80))) print $1 " " $5 " " $7 }' | sort -u)
+  # Исключение: UDP-сокеты Xray на эфемерных портах – исходящие (клиентский UDP через VPN:
+  # DNS, QUIC, звонки), а не службы; входящие на них режет firewall.
+  local lo hi; read -r lo hi </proc/sys/net/ipv4/ip_local_port_range
+  extra=$(ss -Hltunp | awk -v lo="$lo" -v hi="$hi" '$5 !~ /^(127\.0\.0\.1|\[::1\]):/ && $0 !~ /"sshd/ {
+      n = split($5, a, ":"); p = a[n]
+      if ($1 == "udp" && $0 ~ /"xray-linux/ && p + 0 >= lo && p + 0 <= hi) next
+      if (!(p == 443 || ($1 == "tcp" && p == 80))) print $1 " " $5 " " $7 }' | sort -u)
   if [[ -z $extra ]]; then ok "наружу слушают только 80/tcp, 443/tcp+udp и SSH"
   else bad "лишние внешние порты: $(tr '\n' ';' <<<"$extra")"; fi
 
@@ -433,8 +438,7 @@ cmd_check() {
 
   # Сайт маскировки внешний: одна неудачная попытка – ещё не проблема, три – проблема.
   tls13_h2() {
-    local i
-    for i in 1 2 3; do
+    for _ in 1 2 3; do
       echo | timeout 8 openssl s_client -connect "$1:443" -servername "$1" -tls1_3 -alpn h2 2>/dev/null |
         grep -q 'ALPN protocol: h2' && return 0
       sleep 2

@@ -1,4 +1,7 @@
 # shellcheck shell=bash
+# Переменные библиотеки (цвета, VPNKIT_KEYS, REALITY_HARDEN…) используют подключающие её
+# install.sh и vpnctl – при отдельной проверке файла shellcheck считает их неиспользуемыми.
+# shellcheck disable=SC2034
 # Общие функции vpnkit: вывод, разбор KEY=VALUE без исполнения, вызов API панели.
 # Подключается из install.sh и vpnctl; сам ничего не делает.
 

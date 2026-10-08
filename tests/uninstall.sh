@@ -55,7 +55,7 @@ expect "nginx ведёт dl.google.com в REALITY" grep -q 'dl.google.com vpnkit
 sl=$(vpnctl user link dave --all | grep -m1 '^vless://.*type=tcp' || true)
 expect "в ссылке новый SNI" bash -c '[[ $0 == *sni=dl.google.com* ]]' "$sl"
 /src/tests/link2xray.py "$sl" 10812 >/tmp/client-sni.json
-/opt/3x-ui/current/bin/xray-linux-* run -c /tmp/client-sni.json >/tmp/client-sni.log 2>&1 &
+"$(find /opt/3x-ui/current/bin -name 'xray-linux-*' | head -1)" run -c /tmp/client-sni.json >/tmp/client-sni.log 2>&1 &
 sni_pid=$!
 expect "трафик через REALITY с новым SNI" bash -c 'for _ in $(seq 20); do
   [[ $(curl -s -m 10 -o /dev/null -w %{http_code} -x socks5h://127.0.0.1:10812 https://www.google.com/generate_204) == 204 ]] && exit 0; sleep 1; done; exit 1'
@@ -81,7 +81,7 @@ vpnctl user add erin >/dev/null
 xl=$(vpnctl user link erin --all | grep -m1 '^vless://.*type=xhttp' || true)
 expect "XHTTP-ссылка с ML-KEM-768" bash -c '[[ $0 == *encryption=mlkem768x25519plus.* ]]' "$xl"
 /src/tests/link2xray.py "$xl" 10811 >/tmp/client-enc.json
-/opt/3x-ui/current/bin/xray-linux-* run -c /tmp/client-enc.json >/tmp/client-enc.log 2>&1 &
+"$(find /opt/3x-ui/current/bin -name 'xray-linux-*' | head -1)" run -c /tmp/client-enc.json >/tmp/client-enc.log 2>&1 &
 enc_pid=$!
 expect "трафик через XHTTP + ML-KEM" bash -c 'for _ in $(seq 20); do
   [[ $(curl -s -m 10 -o /dev/null -w %{http_code} -x socks5h://127.0.0.1:10811 https://www.google.com/generate_204) == 204 ]] && exit 0; sleep 1; done; exit 1'

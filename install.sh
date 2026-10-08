@@ -50,7 +50,7 @@ WWW=/var/www/vpnkit
 ACME_ROOT=/var/www/vpnkit-acme
 NGINX_SITE=/etc/nginx/conf.d/vpnkit.conf
 NGINX_DEFAULT=/etc/nginx/sites-enabled/default
-XUI_ENVS=(XUI_DB_FOLDER=$XUI_HOME XUI_BIN_FOLDER=$XUI_HOME/bin XUI_LOG_FOLDER=$XUI_LOG)
+XUI_ENVS=("XUI_DB_FOLDER=$XUI_HOME" "XUI_BIN_FOLDER=$XUI_HOME/bin" "XUI_LOG_FOLDER=$XUI_LOG")
 
 # ---------- параметры ----------
 
