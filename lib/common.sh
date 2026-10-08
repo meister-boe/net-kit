@@ -92,7 +92,8 @@ REALITY_HARDEN='def harden: .maxTimediff = 90000
 VPNKIT_ENV=${VPNKIT_ENV:-/etc/vpnkit/vpnkit.env}
 VPNKIT_KEYS=(PANEL_PORT PANEL_PATH PANEL_USER PANEL_PASS API_TOKEN PUBLIC_IP REALITY_SNI XRAY_PORT INBOUND_ID
   SUB_PORT SUB_PATH SITE_PORT ACME NGINX_DEFAULT_OFF XHTTP_ID XHTTP_PORT XHTTP_SNI XHTTP_PATH HY2_ID HY2_OBFS
-  MTP_ID MTP_PORT MTP_SNI VLESS_ENC FIREWALL EXTRA_TCP EXTRA_UDP SITE_DOMAINS STORE_DOMAIN)
+  MTP_ID MTP_PORT MTP_SNI VLESS_ENC FIREWALL EXTRA_TCP EXTRA_UDP SITE_DOMAINS STORE_DOMAIN
+  GIT_DOMAIN GIT_PORT GIT_SSH_PORT)
 VPNKIT_TLS=/etc/vpnkit/tls
 VPNKIT_LEGO=/etc/vpnkit/lego
 SITE_TLS=/etc/vpnkit/tls/site
@@ -100,8 +101,15 @@ SITE_TLS=/etc/vpnkit/tls/site
 # ссылка на текущий. Отдаётся на STORE_DOMAIN тем же nginx с сертификатом доменов сайта.
 STORE_DIR=/var/www/vpnkit-store
 
-cert_domains() { # домены общего сертификата сайта: SITE_DOMAINS и STORE_DOMAIN
-  local d; for d in ${SITE_DOMAINS-} ${STORE_DOMAIN-}; do echo "$d"; done
+# Forgejo (модуль git): код – /opt/forgejo/<версия>, данные и репозитории – $FORGEJO_HOME
+# (пользователь forgejo), настройки – $FORGEJO_CONF (root:forgejo, только чтение для службы).
+OPT_FORGEJO=/opt/forgejo
+FORGEJO_HOME=/var/lib/forgejo
+FORGEJO_CONF=/etc/forgejo/app.ini
+forgejo_cli() { (cd "$FORGEJO_HOME" && runuser -u forgejo -- "$OPT_FORGEJO/current/forgejo" --config "$FORGEJO_CONF" --work-path "$FORGEJO_HOME" "$@"); }
+
+cert_domains() { # домены общего сертификата: сайт, магазин, git
+  local d; for d in ${SITE_DOMAINS-} ${STORE_DOMAIN-} ${GIT_DOMAIN-}; do echo "$d"; done
 }
 
 # store_page КАТАЛОГ – index.html со ссылками на *.apk каталога: имя, размер, SHA256.

@@ -8,7 +8,7 @@ test:
 	# Docker Hub иногда рвёт соединение при проверке базового образа – до трёх попыток.
 	for i in 1 2 3; do docker build -q -t $(IMAGE) -f tests/docker/Dockerfile . && break; \
 	  [ $$i = 3 ] && exit 1; sleep 10; done
-	docker run --rm --add-host game.test:127.0.0.1 --add-host www.game.test:127.0.0.1 --add-host store.game.test:127.0.0.1 \
+	docker run --rm --add-host game.test:127.0.0.1 --add-host www.game.test:127.0.0.1 --add-host store.game.test:127.0.0.1 --add-host git.game.test:127.0.0.1 \
 	  -v $(CURDIR)/tests/.cache:/cache:ro \
 	  -e VPNKIT_OFFLINE=/cache $(IMAGE)
 
@@ -16,7 +16,8 @@ test:
 test-systemd:
 	tests/systemd/run.sh
 
-# shellcheck локально или, если его нет, из официального Docker-образа.
+# shellcheck локально или, если его нет, из официального Docker-образа. Падает только на
+# предупреждениях и ошибках: замечания info (SC2016 в bash -c '…' тестов и т. п.) – намеренные.
 SHELLCHECK := $(shell command -v shellcheck || echo docker run --rm -v $(CURDIR):/mnt:ro -w /mnt koalaman/shellcheck:stable)
 lint:
-	$(SHELLCHECK) -x install.sh bin/vpnctl lib/common.sh tests/docker/e2e.sh tests/systemd/run.sh tests/systemd/checks.sh tests/uninstall.sh tests/fetch-deps.sh tools/site-push.sh
+	$(SHELLCHECK) -x -S warning install.sh bin/vpnctl lib/common.sh tests/docker/e2e.sh tests/systemd/run.sh tests/systemd/checks.sh tests/uninstall.sh tests/fetch-deps.sh tools/site-push.sh

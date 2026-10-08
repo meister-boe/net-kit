@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# fetch-deps.sh – скачивает закреплённые архивы (3X-UI и lego) в tests/.cache один раз
+# fetch-deps.sh – скачивает закреплённые архивы (3X-UI, lego, Forgejo) в tests/.cache один раз
 # и сверяет SHA256 с versions.env. Имена – как в кэше установщика, поэтому каталог
 # годится для install.sh --offline-dir: контейнеры не зависят от доступности GitHub.
 set -Eeuo pipefail
@@ -23,3 +23,5 @@ mkdir -p "$CACHE"
 xv=$(v XUI_VERSION); lv=$(v LEGO_VERSION)
 get "x-ui-$xv-linux-$ARCH.tar.gz" "$(v XUI_URL_BASE)/$xv/x-ui-linux-$ARCH.tar.gz" "$(v "XUI_SHA256_$ARCH")"
 get "lego_${lv}_linux_$ARCH.tar.gz" "$(v LEGO_URL_BASE)/$lv/lego_${lv}_linux_$ARCH.tar.gz" "$(v "LEGO_SHA256_$ARCH")"
+fv=$(v FORGEJO_VERSION)
+get "forgejo-${fv#v}-linux-$ARCH.xz" "$(v FORGEJO_URL_BASE)/$fv/forgejo-${fv#v}-linux-$ARCH.xz" "$(v "FORGEJO_SHA256_$ARCH")"

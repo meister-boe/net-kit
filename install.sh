@@ -6,6 +6,7 @@
 #                     [--mtproto-sni www.cloudflare.com] [--vless-enc] [--firewall]
 #                     [--site-domain example.org --site-domain www.example.org]
 #                     [--store-domain store.example.org]
+#                     [--git-domain git.example.org [--git-ssh-port 2222]]
 #                     [--no-acme] [--offline-dir КАТАЛОГ]
 #
 # Подключения: VLESS+REALITY (TCP) и VLESS+XHTTP+REALITY за nginx на 443 по разным SNI,
@@ -15,6 +16,10 @@
 # --vless-enc включает поверх XHTTP постквантовое шифрование VLESS (ML-KEM-768). Его
 # понимают только клиенты на Xray 25.8+, а включается оно сразу для всех на XHTTP –
 # поэтому выключено по умолчанию. Однажды включённое остаётся при повторной установке.
+#
+# --git-domain ставит Forgejo (версия в versions.env): HTTP только на 127.0.0.1 за nginx
+# по SNI домена, встроенный SSH на --git-ssh-port, SQLite, регистрация закрыта, без
+# обращений наружу. Администратор – vpnctl git admin ИМЯ.
 #   sudo ./install.sh --uninstall [--purge] [-y]
 #
 # --uninstall убирает службу, /opt/3x-ui, /opt/vpnkit и правило nginx, но оставляет
@@ -57,7 +62,7 @@ XUI_ENVS=("XUI_DB_FOLDER=$XUI_HOME" "XUI_BIN_FOLDER=$XUI_HOME/bin" "XUI_LOG_FOLD
 
 # ---------- параметры ----------
 
-ARG_VLESS_ENC=no ARG_FIREWALL=no ARG_SITE_DOMAINS="" ARG_STORE_DOMAIN="" ARG_IP="" ARG_SNI="" ARG_XHTTP_SNI="" ARG_MTP_SNI="www.cloudflare.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
+ARG_VLESS_ENC=no ARG_FIREWALL=no ARG_SITE_DOMAINS="" ARG_STORE_DOMAIN="" ARG_GIT_DOMAIN="" ARG_GIT_SSH_PORT="" ARG_IP="" ARG_SNI="" ARG_XHTTP_SNI="" ARG_MTP_SNI="www.cloudflare.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
 while [[ $# -gt 0 ]]; do
   case $1 in
     --ip) ARG_IP=${2-}; shift 2 ;;
@@ -72,6 +77,12 @@ while [[ $# -gt 0 ]]; do
     --store-domain)
       [[ ${2-} =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ && ${2-} == *.* ]] || die "--store-domain: доменное имя в нижнем регистре"
       ARG_STORE_DOMAIN=$2; shift 2 ;;
+    --git-domain)
+      [[ ${2-} =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ && ${2-} == *.* ]] || die "--git-domain: доменное имя в нижнем регистре"
+      ARG_GIT_DOMAIN=$2; shift 2 ;;
+    --git-ssh-port)
+      [[ ${2-} =~ ^[0-9]+$ ]] && ((${2} >= 1025 && ${2} <= 65535)) || die "--git-ssh-port: порт 1025–65535"
+      ARG_GIT_SSH_PORT=$2; shift 2 ;;
     --offline-dir) ARG_OFFLINE=${2-}; shift 2 ;;
     --no-acme) NO_ACME=yes; shift ;;
     --uninstall) MODE=uninstall; shift ;;
@@ -93,11 +104,14 @@ case $(uname -m) in
   *) die "Архитектура $(uname -m) не поддерживается (нужна amd64 или arm64)." ;;
 esac
 
-read_env "$SRC/versions.env" XUI_VERSION XUI_URL_BASE "XUI_SHA256_$ARCH" LEGO_VERSION LEGO_URL_BASE "LEGO_SHA256_$ARCH"
+read_env "$SRC/versions.env" XUI_VERSION XUI_URL_BASE "XUI_SHA256_$ARCH" LEGO_VERSION LEGO_URL_BASE "LEGO_SHA256_$ARCH" \
+  FORGEJO_VERSION FORGEJO_URL_BASE "FORGEJO_SHA256_$ARCH"
 sha_var="XUI_SHA256_$ARCH"; XUI_SHA256=${!sha_var-}
 sha_var="LEGO_SHA256_$ARCH"; LEGO_SHA256=${!sha_var-}
 [[ $XUI_VERSION =~ ^v[0-9]+(\.[0-9]+)+$ && $XUI_SHA256 =~ ^[0-9a-f]{64}$ ]] || die "versions.env повреждён (3X-UI)"
 [[ $LEGO_VERSION =~ ^v[0-9]+(\.[0-9]+)+$ && $LEGO_SHA256 =~ ^[0-9a-f]{64}$ ]] || die "versions.env повреждён (lego)"
+sha_var="FORGEJO_SHA256_$ARCH"; FORGEJO_SHA256=${!sha_var-}
+[[ $FORGEJO_VERSION =~ ^v[0-9]+(\.[0-9]+)+$ && $FORGEJO_SHA256 =~ ^[0-9a-f]{64}$ ]] || die "versions.env повреждён (Forgejo)"
 
 # Без systemd (контейнер для тестов) службы запускаются напрямую.
 has_systemd() { [[ -d /run/systemd/system ]]; }
@@ -144,7 +158,9 @@ private_ip() { [[ $1 =~ ^(10\.|127\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100
 
 uninstall() {
   local what="службы x-ui и vpnkit-cert, /opt/3x-ui, /opt/lego, /opt/vpnkit, vpnctl, правила nginx и сайт-приманку"
+  [[ -d $OPT_FORGEJO ]] && what+=", служба forgejo и /opt/forgejo"
   [[ $PURGE == yes ]] && what+=", а также базу клиентов /var/lib/x-ui, /etc/vpnkit (ключи, сертификат), кэш, логи и пользователя xui"
+  [[ $PURGE == yes && -d $FORGEJO_HOME ]] && what+=", ${Y}репозитории и базу Forgejo $FORGEJO_HOME${N}, /etc/forgejo и пользователя forgejo"
   if [[ $YES != yes ]]; then
     [[ -t 0 ]] || die "Без терминала удаление только с -y"
     local ans=""
@@ -158,12 +174,15 @@ uninstall() {
   [[ -f $VPNKIT_ENV ]] && read_env "$VPNKIT_ENV" NGINX_DEFAULT_OFF
   if has_systemd; then
     systemctl disable --now x-ui vpnkit-cert.timer >/dev/null 2>&1 || true
+    systemctl disable --now forgejo >/dev/null 2>&1 || true
   else
+    pkill -u forgejo -f "^$OPT_FORGEJO/" 2>/dev/null || true
     pkill -u xui -f "^$OPT_XUI/" 2>/dev/null || true
     pkill -u xui -f "^$XUI_HOME/bin/" 2>/dev/null || true
     sleep 2
   fi
-  rm -f /etc/systemd/system/x-ui.service /etc/systemd/system/vpnkit-cert.service /etc/systemd/system/vpnkit-cert.timer
+  rm -f /etc/systemd/system/x-ui.service /etc/systemd/system/vpnkit-cert.service /etc/systemd/system/vpnkit-cert.timer \
+    /etc/systemd/system/forgejo.service
   has_systemd && systemctl daemon-reload
 
   # nginx: убираем только своё – include и файл stream; остальной конфиг не трогаем.
@@ -188,7 +207,7 @@ uninstall() {
   port_free 443 || warn "443 всё ещё кто-то слушает: ss -ltnp 'sport = :443'"
 
   rm -f /usr/local/sbin/vpnctl
-  rm -rf -- "$OPT_KIT" "$OPT_XUI" "$OPT_LEGO"
+  rm -rf -- "$OPT_KIT" "$OPT_XUI" "$OPT_LEGO" "$OPT_FORGEJO"
 
   if [[ $PURGE == yes ]]; then
     rm -rf -- "$XUI_HOME" "$XUI_LOG" /etc/vpnkit "$CACHE"
@@ -198,6 +217,8 @@ uninstall() {
       if [[ -f /etc/nftables.conf.orig ]]; then mv -f /etc/nftables.conf.orig /etc/nftables.conf; else rm -f /etc/nftables.conf; fi
     fi
     id xui >/dev/null 2>&1 && userdel xui
+    rm -rf -- "$FORGEJO_HOME" /etc/forgejo
+    if id forgejo >/dev/null 2>&1; then userdel forgejo; fi
     say "vpnkit удалён полностью."
   else
     say "vpnkit удалён. Данные оставлены: $XUI_HOME, /etc/vpnkit, пользователь xui."
@@ -212,6 +233,8 @@ if [[ $MODE == uninstall ]]; then uninstall; exit 0; fi
 # ---------- пакеты и пользователь ----------
 
 PKGS=(ca-certificates curl jq openssl iproute2 nginx libnginx-mod-stream qrencode age sqlite3 nftables rsync)
+# Forgejo нужен git, архив релиза – .xz.
+if [[ -n $ARG_GIT_DOMAIN ]] || grep -qs '^GIT_DOMAIN=.' "$VPNKIT_ENV"; then PKGS+=(git xz-utils); fi
 # Пакеты уже стоят (повторная установка) – apt не трогаем: быстрее и без зеркал.
 if dpkg-query -W -f='${Status}\n' "${PKGS[@]}" 2>/dev/null | grep -vqx 'install ok installed' ||
    (( $(dpkg-query -W -f='${Status}\n' "${PKGS[@]}" 2>/dev/null | wc -l) < ${#PKGS[@]} )); then
@@ -315,6 +338,12 @@ if [[ -n $ARG_SITE_DOMAINS ]]; then SITE_DOMAINS=$ARG_SITE_DOMAINS; fi
 SITE_DOMAINS=${SITE_DOMAINS-}
 if [[ -n $ARG_STORE_DOMAIN ]]; then STORE_DOMAIN=$ARG_STORE_DOMAIN; fi
 STORE_DOMAIN=${STORE_DOMAIN-}
+if [[ -n $ARG_GIT_DOMAIN ]]; then GIT_DOMAIN=$ARG_GIT_DOMAIN; fi
+GIT_DOMAIN=${GIT_DOMAIN-}
+if [[ -n $GIT_DOMAIN ]]; then
+  GIT_PORT=${GIT_PORT:-$(rand_port)}
+  GIT_SSH_PORT=${ARG_GIT_SSH_PORT:-${GIT_SSH_PORT:-2222}}
+fi
 NGINX_DEFAULT_OFF=${NGINX_DEFAULT_OFF:-no}
 if [[ -n $ARG_IP ]]; then
   PUBLIC_IP=$ARG_IP
@@ -581,6 +610,174 @@ for e in $(api GET clients/list | jq -r --argjson n "$new_ids" '(if type == "arr
   say "Пользователь $e подключён к новым протоколам"
 done
 
+# ---------- Forgejo (модуль git) ----------
+
+# Только при GIT_DOMAIN. Бинарник – по сумме из versions.env, данные – $FORGEJO_HOME от
+# forgejo, app.ini – root:forgejo 640: служба его читает, но не меняет. Секреты создаются
+# один раз (/etc/forgejo/secrets.env), app.ini собирается заново и сравнивается: служба
+# перезапускается, только если сменились версия, настройки или юнит.
+if [[ -n $GIT_DOMAIN ]]; then
+  fg_dest="$OPT_FORGEJO/$FORGEJO_VERSION"
+  if [[ ! -x $fg_dest/forgejo ]]; then
+    fetch_pinned "forgejo-${FORGEJO_VERSION#v}-linux-$ARCH.xz" \
+      "$FORGEJO_URL_BASE/$FORGEJO_VERSION/forgejo-${FORGEJO_VERSION#v}-linux-$ARCH.xz" "$FORGEJO_SHA256" "$tmp/forgejo.xz"
+    xz -dc "$tmp/forgejo.xz" >"$tmp/forgejo"
+    install -d -m 755 "$OPT_FORGEJO" "$fg_dest"
+    install -m 755 -o root -g root "$tmp/forgejo" "$fg_dest/forgejo"
+  fi
+  FG_CHANGED=0
+  [[ $(readlink "$OPT_FORGEJO/current" 2>/dev/null || true) == "$fg_dest" ]] || FG_CHANGED=1
+  ln -sfn "$fg_dest" "$OPT_FORGEJO/current"
+  say "Forgejo $FORGEJO_VERSION: $fg_dest"
+
+  id forgejo >/dev/null 2>&1 || useradd --system --home-dir "$FORGEJO_HOME" --no-create-home --shell /usr/sbin/nologin forgejo
+  install -d -o forgejo -g forgejo -m 750 "$FORGEJO_HOME" "$FORGEJO_HOME/data" "$FORGEJO_HOME/repos" "$FORGEJO_HOME/log" "$FORGEJO_HOME/custom"
+  install -d -o root -g forgejo -m 750 /etc/forgejo
+  if [[ ! -s /etc/forgejo/secrets.env ]]; then
+    fg_secret() { runuser -u forgejo -- "$OPT_FORGEJO/current/forgejo" generate secret "$1"; }
+    (umask 077; {
+      echo "FG_SECRET_KEY=$(fg_secret SECRET_KEY)"
+      echo "FG_INTERNAL_TOKEN=$(fg_secret INTERNAL_TOKEN)"
+      echo "FG_JWT_SECRET=$(fg_secret JWT_SECRET)"
+      echo "FG_LFS_JWT_SECRET=$(fg_secret LFS_JWT_SECRET)"
+    } >/etc/forgejo/secrets.env)
+  fi
+  read_env /etc/forgejo/secrets.env FG_SECRET_KEY FG_INTERNAL_TOKEN FG_JWT_SECRET FG_LFS_JWT_SECRET
+  [[ -n ${FG_SECRET_KEY-} && -n ${FG_INTERNAL_TOKEN-} && -n ${FG_JWT_SECRET-} && -n ${FG_LFS_JWT_SECRET-} ]] ||
+    die "/etc/forgejo/secrets.env неполный"
+
+  # Нейтральное имя, без версии в подвале; проверка обновлений, федерация, почта, аватары
+  # из сети и миграции из локальной сети выключены – служба сама наружу не ходит.
+  cat >"$tmp/app.ini" <<INI
+; vpnkit: собирается install.sh – правки руками перезапишутся.
+APP_NAME = Git
+RUN_USER = forgejo
+RUN_MODE = prod
+WORK_PATH = $FORGEJO_HOME
+
+[server]
+PROTOCOL = http
+HTTP_ADDR = 127.0.0.1
+HTTP_PORT = $GIT_PORT
+DOMAIN = $GIT_DOMAIN
+ROOT_URL = https://$GIT_DOMAIN/
+APP_DATA_PATH = $FORGEJO_HOME/data
+DISABLE_SSH = false
+START_SSH_SERVER = true
+SSH_DOMAIN = $GIT_DOMAIN
+SSH_PORT = $GIT_SSH_PORT
+SSH_LISTEN_PORT = $GIT_SSH_PORT
+LFS_START_SERVER = true
+LFS_JWT_SECRET = $FG_LFS_JWT_SECRET
+OFFLINE_MODE = true
+
+[database]
+DB_TYPE = sqlite3
+PATH = $FORGEJO_HOME/data/forgejo.db
+
+[repository]
+ROOT = $FORGEJO_HOME/repos
+DEFAULT_PRIVATE = private
+
+[security]
+INSTALL_LOCK = true
+SECRET_KEY = $FG_SECRET_KEY
+INTERNAL_TOKEN = $FG_INTERNAL_TOKEN
+REVERSE_PROXY_TRUSTED_PROXIES = 127.0.0.1/32
+
+[oauth2]
+JWT_SECRET = $FG_JWT_SECRET
+
+[service]
+DISABLE_REGISTRATION = true
+REQUIRE_SIGNIN_VIEW = true
+DEFAULT_KEEP_EMAIL_PRIVATE = true
+
+[session]
+COOKIE_SECURE = true
+
+[mailer]
+ENABLED = false
+
+[picture]
+DISABLE_GRAVATAR = true
+ENABLE_FEDERATED_AVATAR = false
+
+[federation]
+ENABLED = false
+
+[migrations]
+ALLOW_LOCALNETWORKS = false
+
+[cron.update_checker]
+ENABLED = false
+
+[other]
+SHOW_FOOTER_VERSION = false
+SHOW_FOOTER_TEMPLATE_LOAD_TIME = false
+
+[log]
+MODE = console
+LEVEL = Warn
+INI
+  if ! cmp -s "$tmp/app.ini" "$FORGEJO_CONF"; then
+    install -o root -g forgejo -m 640 "$tmp/app.ini" "$FORGEJO_CONF"; FG_CHANGED=1
+  fi
+
+  cat >"$tmp/forgejo.service" <<UNIT
+[Unit]
+Description=Forgejo (vpnkit)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=forgejo
+Group=forgejo
+WorkingDirectory=$FORGEJO_HOME
+Environment=USER=forgejo HOME=$FORGEJO_HOME
+ExecStart=$OPT_FORGEJO/current/forgejo web --config $FORGEJO_CONF --work-path $FORGEJO_HOME
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=$FORGEJO_HOME
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  if ! cmp -s "$tmp/forgejo.service" /etc/systemd/system/forgejo.service; then
+    install -m 644 "$tmp/forgejo.service" /etc/systemd/system/forgejo.service; FG_CHANGED=1
+  fi
+  forgejo_running() {
+    if has_systemd; then systemctl is-active -q forgejo; else pgrep -u forgejo -f "^$OPT_FORGEJO/current/forgejo web" >/dev/null; fi
+  }
+  if [[ $FG_CHANGED == 1 ]] || ! forgejo_running; then
+    say "Запускаю Forgejo от пользователя forgejo на 127.0.0.1:$GIT_PORT, SSH – порт $GIT_SSH_PORT"
+    if has_systemd; then
+      systemctl daemon-reload
+      systemctl enable -q forgejo
+      systemctl restart forgejo
+    else
+      pkill -u forgejo -f "^$OPT_FORGEJO/" 2>/dev/null || true
+      sleep 1
+      (cd "$FORGEJO_HOME" && setpriv --reuid=forgejo --regid=forgejo --init-groups --inh-caps=-all \
+        env USER=forgejo HOME="$FORGEJO_HOME" setsid "$OPT_FORGEJO/current/forgejo" web \
+        --config "$FORGEJO_CONF" --work-path "$FORGEJO_HOME" >>"$FORGEJO_HOME/log/stdout.log" 2>&1 </dev/null &)
+    fi
+    wait_port "$GIT_PORT" 60 || die "Forgejo не поднялся на 127.0.0.1:$GIT_PORT (journalctl -u forgejo или $FORGEJO_HOME/log)"
+  else
+    say "Forgejo уже работает, версия и настройки прежние – без перезапуска"
+  fi
+fi
+
 # ---------- TLS, сайт-приманка, nginx ----------
 
 # Сайт-приманка: релизы в $SITE_DIR/releases, $WWW – ссылка на текущий. Свой сайт (игра)
@@ -618,7 +815,7 @@ fi
 # Сертификат доменов сайта и магазина – общий: пока Let's Encrypt не выдал настоящий –
 # самоподписанный, чтобы конфиг nginx был валиден. Самоподписанный перевыпускается, если
 # появился новый домен; настоящий перевыпустит vpnctl cert renew (--force-cert-domains).
-site_server="" store_server=""
+site_server="" store_server="" git_server=""
 CERT_DOMAINS=$(cert_domains | paste -sd " " -)
 if [[ -n $CERT_DOMAINS ]]; then
   sans=$(openssl x509 -in "$SITE_TLS/fullchain.pem" -noout -ext subjectAltName 2>/dev/null || true)
@@ -657,6 +854,32 @@ server {
         include /etc/nginx/vpnkit-site-headers.conf;
         add_header Cache-Control \"no-cache\" always;
         try_files \$uri =404;
+    }
+}"
+fi
+if [[ -n $GIT_DOMAIN ]]; then
+  # Forgejo: TLS снимает nginx, дальше – HTTP на loopback. Большие push – без буферизации.
+  git_server="
+server {
+    listen 127.0.0.1:$SITE_PORT ssl proxy_protocol;
+    http2 on;
+    server_name $GIT_DOMAIN;
+    server_tokens off;
+    ssl_certificate $SITE_TLS/fullchain.pem;
+    ssl_certificate_key $SITE_TLS/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    set_real_ip_from 127.0.0.1;
+    real_ip_header proxy_protocol;
+    client_max_body_size 1g;
+    location / {
+        proxy_pass http://127.0.0.1:$GIT_PORT;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$proxy_protocol_addr;
+        proxy_set_header X-Forwarded-For \$proxy_protocol_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 1h;
     }
 }"
 fi
@@ -741,6 +964,7 @@ server {
 }
 $site_server
 $store_server
+$git_server
 NGX
 
 cat >"$NGINX_STREAM" <<NGX
@@ -834,6 +1058,9 @@ echo
 echo "Пользователи:   ${B}vpnctl user add имя${N}   (подписка одной ссылкой; vpnctl help – все команды)"
 echo "Сертификат:     $( [[ $ACME == yes ]] && echo "Let's Encrypt на IP, продлевается таймером vpnkit-cert" || echo "самоподписанный (--no-acme или частный IP)")"
 echo "Проверка:       ${B}vpnctl check${N}"
+if [[ -n $GIT_DOMAIN ]]; then
+  echo "Forgejo:        https://$GIT_DOMAIN/, SSH – порт $GIT_SSH_PORT; администратор: ${B}vpnctl git admin имя${N}"
+fi
 echo "Панель (только через SSH-туннель, на своём компьютере):"
 echo "  ssh -N -L 2053:127.0.0.1:$PANEL_PORT root@$PUBLIC_IP"
 echo "  затем http://127.0.0.1:2053/$PANEL_PATH/  – логин и пароль в $VPNKIT_ENV"

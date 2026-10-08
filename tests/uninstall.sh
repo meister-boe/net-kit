@@ -34,6 +34,8 @@ expect "nginx -t проходит" nginx -t -q
 expect "нет сайта vpnkit в nginx" test ! -e /etc/nginx/conf.d/vpnkit.conf
 expect "нет приманки" test ! -e /var/www/vpnkit
 expect "нет магазина" test ! -e /var/www/vpnkit-store
+expect "Forgejo остановлен, /opt/forgejo удалён" bash -c '! pgrep -u forgejo >/dev/null && test ! -e /opt/forgejo'
+expect "репозитории Forgejo на месте" test -d /var/lib/forgejo/repos/boe/probe.git
 expect "стандартный сайт nginx возвращён" test -L /etc/nginx/sites-enabled/default
 expect "нет /opt/lego" test ! -e /opt/lego
 expect "база клиентов на месте" test -f /var/lib/x-ui/x-ui.db
@@ -72,6 +74,8 @@ expect "нет /var/log/x-ui" test ! -e /var/log/x-ui
 expect "нет пользователя xui" bash -c '! id xui >/dev/null 2>&1'
 expect "нет /opt/3x-ui" test ! -e /opt/3x-ui
 expect "нет кэша архива" test ! -e /var/cache/vpnkit
+expect "нет данных Forgejo и /etc/forgejo" bash -c 'test ! -e /var/lib/forgejo && test ! -e /etc/forgejo'
+expect "нет пользователя forgejo" bash -c '! id forgejo >/dev/null 2>&1'
 if has_systemd; then
   expect "purge снял firewall vpnkit" bash -c '! nft list table inet vpnkit_fw >/dev/null 2>&1 && ! grep -qs vpnkit_fw /etc/nftables.conf'
 fi

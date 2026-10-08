@@ -22,8 +22,8 @@ field() { api_list | jq -r --arg e "$1" "map(select(.email == \$e))[0].$2"; }
 
 step "Установка"
 # Домены сайта для теста: в контейнере их «DNS» – /etc/hosts.
-grep -q game.test /etc/hosts || echo "127.0.0.1 game.test www.game.test store.game.test" >>/etc/hosts
-inst --ip 127.0.0.1 --site-domain game.test --site-domain www.game.test
+grep -q game.test /etc/hosts || echo "127.0.0.1 game.test www.game.test store.game.test git.game.test" >>/etc/hosts
+inst --ip 127.0.0.1 --site-domain game.test --site-domain www.game.test --git-domain git.game.test
 expect "vpnctl в PATH" command -v vpnctl
 expect "3X-UI в /opt" test -x /opt/3x-ui/current/x-ui
 expect "панель работает от xui" pgrep -u xui -f '^/opt/3x-ui/current/x-ui'
@@ -151,6 +151,35 @@ client() { # ссылка порт – поднимает клиента Xray, �
   echo $!
 }
 
+step "Forgejo"
+gc() { curl -sk --resolve git.game.test:443:127.0.0.1 "$@"; }
+expect "Forgejo работает от forgejo" pgrep -u forgejo -f '^/opt/forgejo/current/forgejo web'
+expect "HTTP Forgejo слушает только loopback" bash -c 'p=$(sed -n "s/^GIT_PORT=//p" /etc/vpnkit/vpnkit.env); a=$(ss -Hltn "sport = :$p" | awk "{print \$4}"); [[ -n $a ]] && ! grep -vq "^127\.0\.0\.1:" <<<"$a"'
+expect "app.ini: 640 root:forgejo, служба его не меняет" bash -c '[[ $(stat -c "%a %U:%G" /etc/forgejo/app.ini) == "640 root:forgejo" ]]'
+expect "наружу не ходит: проверка обновлений и федерация выключены" bash -c 'grep -A1 "^\[cron.update_checker\]" /etc/forgejo/app.ini | grep -q "ENABLED = false" && grep -A1 "^\[federation\]" /etc/forgejo/app.ini | grep -q "ENABLED = false"'
+expect "SSH Forgejo на 2222" eventually 20 bash -c 'ssh-keyscan -p 2222 127.0.0.1 2>/dev/null | grep -q ssh-'
+expect "страница входа через nginx по SNI git.game.test" bash -c "$(declare -f gc); gc https://git.game.test/user/login | grep -q 'name=\"password\"'"
+expect "без входа список репозиториев закрыт" bash -c "$(declare -f gc); [[ \$(gc -o /dev/null -w '%{http_code}' https://git.game.test/explore/repos) == 303 ]]"
+expect "регистрация закрыта" bash -c "$(declare -f gc); ! gc https://git.game.test/user/sign_up | grep -q 'name=\"retype\"'"
+expect "без --git-domain у игры нет Forgejo" bash -c '! curl -sk --resolve game.test:443:127.0.0.1 https://game.test/user/login | grep -q "name=\"password\""'
+gout=$(vpnctl git admin boe)
+gpass=$(sed -n 's/^Пароль (показывается один раз): //p' <<<"$gout")
+expect "vpnctl git admin выдаёт пароль" test -n "$gpass"
+expect "повторный admin с тем же именем отклоняется" bash -c '! vpnctl git admin boe 2>/dev/null'
+expect "API: boe – администратор" bash -c "$(declare -f gc); gc -u \"boe:\$0\" https://git.game.test/api/v1/user | jq -e '.login == \"boe\" and .is_admin' >/dev/null" "$gpass"
+expect "репозиторий создаётся через API" bash -c "$(declare -f gc); gc -u \"boe:\$0\" -H 'Content-Type: application/json' -d '{\"name\":\"probe\"}' https://git.game.test/api/v1/user/repos | jq -e '.name == \"probe\"' >/dev/null" "$gpass"
+expect "аноним не видит репозиторий через API (REQUIRE_SIGNIN_VIEW)" bash -c "$(declare -f gc); [[ \$(gc -o /dev/null -w '%{http_code}' https://git.game.test/api/v1/repos/boe/probe) =~ ^(401|403|404)$ ]]"
+rm -rf /tmp/gitw /tmp/gitc /tmp/gits; mkdir -p /tmp/gitw
+git -C /tmp/gitw init -q -b main && echo "brick" >/tmp/gitw/README && git -C /tmp/gitw add README &&
+  git -C /tmp/gitw -c user.name=t -c user.email=t@t commit -qm init
+expect "git push по HTTPS через nginx" bash -c 'git -C /tmp/gitw -c http.sslVerify=false push -q "https://boe:$0@git.game.test/boe/probe.git" main' "$gpass"
+expect "аноним не клонирует" bash -c '! GIT_TERMINAL_PROMPT=0 git -c http.sslVerify=false ls-remote https://git.game.test/boe/probe.git >/dev/null 2>&1'
+expect "git clone по HTTPS" bash -c 'git -c http.sslVerify=false clone -q "https://boe:$0@git.game.test/boe/probe.git" /tmp/gitc && grep -qx brick /tmp/gitc/README' "$gpass"
+ssh-keygen -q -t ed25519 -N "" -f /tmp/fj_key
+expect "ключ SSH добавляется через API" bash -c "$(declare -f gc); gc -u \"boe:\$0\" -H 'Content-Type: application/json' -d \"\$(jq -nc --arg k \"\$(cat /tmp/fj_key.pub)\" '{title: \"t\", key: \$k}')\" https://git.game.test/api/v1/user/keys | jq -e '.id' >/dev/null" "$gpass"
+expect "git clone по SSH на 2222" bash -c 'GIT_SSH_COMMAND="ssh -i /tmp/fj_key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null" git clone -q ssh://forgejo@git.game.test:2222/boe/probe.git /tmp/gits && grep -qx brick /tmp/gits/README'
+expect "check видит Forgejo" bash -c 'vpnctl check | grep -q "Forgejo отвечает через nginx"'
+
 step "Трафик по всем трём протоколам"
 client_pid=$(client "$link" 10808)
 x_pid=$(client "$xlink" 10809)
@@ -211,6 +240,7 @@ f=$(ls -t /root/vpnkit-backups/*.age | head -1)
 expect "копия зашифрована (нет открытого SQLite)" bash -c '! grep -q "SQLite format" "$0"' "$f"
 mkdir -p /tmp/restore && age -d -i /tmp/age.key "$f" | tar -xz -C /tmp/restore
 expect "в копии есть alice" bash -c 'sqlite3 /tmp/restore/var/lib/x-ui/x-ui.db .dump | grep -q alice'
+expect "в копии – репозиторий и база Forgejo" bash -c 'test -d /tmp/restore/var/lib/forgejo/repos/boe/probe.git && sqlite3 /tmp/restore/var/lib/forgejo/data/forgejo.db "select name from user" | grep -qx boe'
 expect "ключ запомнен – второй backup без параметров" vpnctl backup
 
 step "Удаление"
@@ -220,16 +250,19 @@ expect "alice удалена" test "$(field alice email)" = null
 step "Повторная установка"
 inb=$(grep '^INBOUND_ID=' /etc/vpnkit/vpnkit.env)
 xray_pid() { pgrep -u xui -f '^/var/lib/x-ui/bin/xray-linux' | head -1; }
-# Панель сама перезапускает Xray по отложенному флагу после прошлых шагов (удаление,
-# ротация) – ждём, пока PID 15 с не меняется, чтобы мерить только установщик.
+# Панель сама перезапускает Xray по отложенному флагу после прошлых шагов: после удаления
+# пользователя – «hot apply: clients left the config», бывает и через 30+ с. Ждём, пока PID
+# 45 с не меняется, чтобы мерить только установщик.
 pid_before=$(xray_pid); stable=0
-for _ in $(seq 60); do
+fg_before=$(pgrep -u forgejo -f '^/opt/forgejo/current/forgejo web' | head -1)
+for _ in $(seq 120); do
   sleep 1; p=$(xray_pid)
-  if [[ $p == "$pid_before" ]]; then stable=$((stable + 1)); [[ $stable -ge 15 ]] && break; else pid_before=$p; stable=0; fi
+  if [[ $p == "$pid_before" ]]; then stable=$((stable + 1)); [[ $stable -ge 45 ]] && break; else pid_before=$p; stable=0; fi
 done
 inst --ip 127.0.0.1 >/tmp/reinstall.out
 expect "повторная установка не перезапускает Xray (PID $pid_before)" bash -c \
   '[[ $(pgrep -u xui -f "^/var/lib/x-ui/bin/xray-linux" | head -1) == "$0" ]] || { grep -E "^(==>|!)" /tmp/reinstall.out; journalctl -u x-ui --no-pager -n 300 2>/dev/null | grep -iE "restart|stop|start" | tail -15; false; }' "$pid_before"
+expect "повторная установка не перезапускает Forgejo" bash -c '[[ $(pgrep -u forgejo -f "^/opt/forgejo/current/forgejo web" | head -1) == "$0" ]]' "$fg_before"
 expect "повторная установка не переписывает подключения" bash -c '! grep -q "защита REALITY" /tmp/reinstall.out'
 expect "подключение не задвоилось" test "$(grep '^INBOUND_ID=' /etc/vpnkit/vpnkit.env)" = "$inb"
 expect "check после повтора" bash -c 'vpnctl check >/tmp/check.out 2>&1 || { grep -E "✗|Проблем" /tmp/check.out; false; }'

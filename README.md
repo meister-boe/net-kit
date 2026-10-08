@@ -12,7 +12,8 @@
 git clone <ваш репозиторий> vpnkit && cd vpnkit
 ./install.sh --ip 203.0.113.10 [--sni addons.mozilla.org] [--xhttp-sni www.samsung.com] \
              [--mtproto-sni www.cloudflare.com] [--vless-enc] [--firewall] [--no-acme] \
-             [--site-domain example.org --site-domain www.example.org] [--store-domain store.example.org]
+             [--site-domain example.org --site-domain www.example.org] [--store-domain store.example.org] \
+             [--git-domain git.example.org [--git-ssh-port 2222]]
 ```
 
 | Что | Где |
@@ -108,6 +109,36 @@ VPNKIT_HOST=root@203.0.113.10 VPNKIT_SSH="-i ~/.ssh/key -o IdentitiesOnly=yes" \
 размер и SHA-256 каждого `.apk` (имена – только латиница, цифры, `. _ -`). APK отдаётся с
 типом `application/vnd.android.package-archive` как вложение. До первой выкладки на домене
 страница «скоро». На сервере: `vpnctl site --store`, `… rollback`, `… default`.
+
+## Forgejo (свой git)
+
+`--git-domain git.example.org` ставит Forgejo версии из `versions.env` (бинарник по
+SHA256, как 3X-UI и lego):
+
+| Что | Где |
+|---|---|
+| Бинарник | `/opt/forgejo/<версия>/`, ссылка `current` |
+| Репозитории, база SQLite, ключи SSH-сервера | `/var/lib/forgejo/` (пользователь `forgejo`) |
+| Настройки | `/etc/forgejo/app.ini` (root:forgejo 640, служба не меняет), секреты – `secrets.env` |
+
+HTTP слушает только `127.0.0.1`, снаружи – через nginx по SNI домена с общим
+сертификатом сайта. Git по SSH – встроенный сервер Forgejo на `--git-ssh-port` (2222;
+firewall vpnkit открывает его сам): `ssh://forgejo@git.example.org:2222/владелец/репо.git`.
+Служба – от `forgejo` без capabilities, `ProtectSystem=strict`, пишет только в
+`/var/lib/forgejo`.
+
+Без входа ничего не видно (`REQUIRE_SIGNIN_VIEW`), регистрация закрыта. Почта, проверка
+обновлений, федерация, Gravatar и миграции из локальной сети выключены: сама служба
+наружу не ходит. Версии нет в подвале страниц.
+
+```bash
+vpnctl git admin boe     # администратор, случайный пароль показывается один раз
+vpnctl git               # версия, адрес, пользователи
+```
+
+`vpnctl check` проверяет службу, адреса и права `app.ini`; `vpnctl backup` кладёт в копию
+репозитории и снимок базы Forgejo. `--uninstall` останавливает Forgejo и убирает
+`/opt/forgejo`, но оставляет репозитории. `--purge` удаляет и их.
 
 ## Удаление
 

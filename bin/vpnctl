@@ -13,6 +13,7 @@
 #   vpnctl firewall [apply | open ПОРТ/tcp|udp | close ПОРТ/tcp|udp]
 #   vpnctl site [--store] [deploy КАТАЛОГ | rollback | default] – сайт-приманка (веб-игра)
 #                                          или магазин: страница скачивания APK
+#   vpnctl git [admin ИМЯ]                  – Forgejo: статус; администратор со случайным паролем
 #   vpnctl backup [--recipient age1...]
 #   vpnctl version
 #
@@ -36,6 +37,9 @@ ACME_ROOT=/var/www/vpnkit-acme
 [[ $EUID -eq 0 ]] || die "Запустите от root."
 read_env "$VPNKIT_ENV" "${VPNKIT_KEYS[@]}" BACKUP_RECIPIENT
 CERT_DOMAINS=$(cert_domains | paste -sd " " -)
+# Входящие TCP сверх SSH, 80 и 443: открытые вручную (EXTRA_TCP меняет firewall open/close)
+# и SSH Forgejo. Функция, а не переменная: список нужен уже после изменения EXTRA_TCP.
+fw_tcp() { local l="${EXTRA_TCP-} ${GIT_DOMAIN:+${GIT_SSH_PORT-}}"; read -r l <<<"$l" || true; echo "$l"; }
 [[ $INBOUND_ID =~ ^[0-9]+$ ]] || die "В $VPNKIT_ENV нет INBOUND_ID – запустите install.sh"
 
 # ---------- общие проверки ввода ----------
@@ -451,10 +455,33 @@ cmd_site() {
   esac
 }
 
+# ---------- Forgejo ----------
+
+cmd_git() {
+  [[ -n ${GIT_DOMAIN-} ]] || die "Forgejo не настроен: ./install.sh --git-domain ДОМЕН"
+  case ${1-} in
+    "")
+      echo "Forgejo $("$OPT_FORGEJO/current/forgejo" --version | awk '{print $3}'): https://$GIT_DOMAIN/, SSH – порт $GIT_SSH_PORT"
+      forgejo_cli admin user list 2>/dev/null | clean ;;
+    admin)
+      local name=${2-} out pass
+      [[ $name =~ ^[a-z0-9][a-z0-9_.-]{0,38}$ ]] || die "vpnctl git admin ИМЯ – строчная латиница, цифры, . _ -"
+      # Случайный пароль создаёт сам Forgejo – в ps он не попадает.
+      out=$(forgejo_cli admin user create --admin --username "$name" --email "$name@$GIT_DOMAIN" \
+        --random-password --random-password-length 24 --must-change-password=false 2>&1) ||
+        die "Forgejo не создал $name: $(clean <<<"$out" | tail -1)"
+      pass=$(sed -n "s/.*generated random password is '\(.*\)'.*/\1/p" <<<"$out")
+      [[ -n $pass ]] || die "Forgejo не показал пароль: $(clean <<<"$out" | tail -1)"
+      say "Администратор $name создан: https://$GIT_DOMAIN/"
+      echo "Пароль (показывается один раз): $pass" ;;
+    *) die "vpnctl git [admin ИМЯ]" ;;
+  esac
+}
+
 # ---------- firewall ----------
 
 # Своя таблица nftables inet vpnkit_fw: входящие – только SSH (порты из sshd -T), 80/tcp,
-# 443/tcp+udp и дополнительные порты модулей (EXTRA_TCP, EXTRA_UDP). Без flush ruleset –
+# 443/tcp+udp и дополнительные порты (EXTRA_TCP, EXTRA_UDP, SSH Forgejo). Без flush ruleset –
 # чужие таблицы (Docker и т. п.) не трогаются. Чужой /etc/nftables.conf с правилами – не
 # перезаписывается.
 NFT_CONF=/etc/nftables.conf
@@ -464,7 +491,7 @@ port_list() { tr ' ' '\n' <<<"$*" | grep -E '^[0-9]+$' | sort -un | paste -sd, |
 
 render_firewall() {
   local tcp udp
-  tcp=$(port_list "$(ssh_ports) 80 443 ${EXTRA_TCP-}")
+  tcp=$(port_list "$(ssh_ports) 80 443 $(fw_tcp)")
   udp=$(port_list "443 ${EXTRA_UDP-}")
   cat <<NFT
 #!/usr/sbin/nft -f
@@ -501,7 +528,7 @@ firewall_apply() {
   if ! cmp -s "$tmp" "$NFT_CONF" || ! nft list table inet vpnkit_fw >/dev/null 2>&1; then
     install -m 755 "$tmp" "$NFT_CONF"
     nft -f "$NFT_CONF"
-    say "Firewall: входящие – tcp $(port_list "$(ssh_ports) 80 443 ${EXTRA_TCP-}"); udp $(port_list "443 ${EXTRA_UDP-}")"
+    say "Firewall: входящие – tcp $(port_list "$(ssh_ports) 80 443 $(fw_tcp)"); udp $(port_list "443 ${EXTRA_UDP-}")"
   fi
   rm -f "$tmp"
   if [[ -d /run/systemd/system ]]; then systemctl enable -q nftables 2>/dev/null || true; fi
@@ -590,7 +617,7 @@ cmd_check() {
   # Исключение: UDP-сокеты Xray на эфемерных портах – исходящие (клиентский UDP через VPN:
   # DNS, QUIC, звонки), а не службы; входящие на них режет firewall.
   local lo hi; read -r lo hi </proc/sys/net/ipv4/ip_local_port_range
-  extra=$(ss -Hltunp | awk -v lo="$lo" -v hi="$hi" -v et=" ${EXTRA_TCP-} " -v eu=" ${EXTRA_UDP-} " '$5 !~ /^(127\.0\.0\.1|\[::1\]):/ && $0 !~ /"sshd/ {
+  extra=$(ss -Hltunp | awk -v lo="$lo" -v hi="$hi" -v et=" $(fw_tcp) " -v eu=" ${EXTRA_UDP-} " '$5 !~ /^(127\.0\.0\.1|\[::1\]):/ && $0 !~ /"sshd/ {
       n = split($5, a, ":"); p = a[n]
       if ($1 == "udp" && $0 ~ /"xray-linux/ && p + 0 >= lo && p + 0 <= hi) next
       if (!(p == 443 || ($1 == "tcp" && p == 80) || ($1 == "tcp" && index(et, " " p " ")) || ($1 == "udp" && index(eu, " " p " ")))) print $1 " " $5 " " $7 }' | sort -u)
@@ -598,7 +625,7 @@ cmd_check() {
     if nft list table inet vpnkit_fw >/dev/null 2>&1; then ok "firewall vpnkit загружен"
     else bad "firewall vpnkit не загружен: vpnctl firewall apply"; fi
   fi
-  if [[ -z $extra ]]; then ok "наружу слушают только 80/tcp, 443/tcp+udp, SSH${EXTRA_TCP:+ и tcp $EXTRA_TCP}${EXTRA_UDP:+ udp $EXTRA_UDP}"
+  if [[ -z $extra ]]; then ok "наружу слушают только 80/tcp, 443/tcp+udp, SSH$(t=$(fw_tcp); echo "${t:+ и tcp $t}")${EXTRA_UDP:+ udp $EXTRA_UDP}"
   else bad "лишние внешние порты: $(tr '\n' ';' <<<"$extra")"; fi
 
   if nginx -t -q 2>/dev/null; then ok "конфиг nginx корректен"; else bad "nginx -t не проходит"; fi
@@ -632,6 +659,21 @@ cmd_check() {
     elif ! openssl x509 -in "$sf" -noout -checkend 86400 >/dev/null 2>&1; then bad "сертификат доменов сайта истекает: vpnctl cert renew --now"
     elif ! site_cert_covers; then bad "сертификат сайта покрывает не все домены: vpnctl cert renew --now"
     else ok "сертификат доменов сайта до $(openssl x509 -in "$sf" -noout -enddate | cut -d= -f2)"; fi
+  fi
+  if [[ -n ${GIT_DOMAIN-} ]]; then
+    if pgrep -u forgejo -f "^$OPT_FORGEJO/current/forgejo web" >/dev/null; then ok "Forgejo работает от forgejo"
+    else bad "Forgejo не запущен (systemctl status forgejo)"; fi
+    addrs=$(listen_addrs "$GIT_PORT")
+    if [[ -z $addrs ]]; then bad "Forgejo не слушает 127.0.0.1:$GIT_PORT"
+    elif grep -qv '^127\.0\.0\.1:' <<<"$addrs"; then bad "HTTP Forgejo слушает наружу: $(tr '\n' ' ' <<<"$addrs")"
+    else ok "HTTP Forgejo – только 127.0.0.1:$GIT_PORT"; fi
+    if [[ -n $(listen_addrs "$GIT_SSH_PORT") ]]; then ok "SSH Forgejo на порту $GIT_SSH_PORT"
+    else bad "SSH Forgejo не слушает порт $GIT_SSH_PORT"; fi
+    code=$(curl -sk -m 10 -o /dev/null -w '%{http_code}' --resolve "$GIT_DOMAIN:443:127.0.0.1" "https://$GIT_DOMAIN/user/login" || true)
+    if [[ $code == 200 ]]; then ok "Forgejo отвечает через nginx: https://$GIT_DOMAIN/"
+    else bad "https://$GIT_DOMAIN/ через nginx: код $code"; fi
+    if [[ $(stat -c '%a %U:%G' "$FORGEJO_CONF" 2>/dev/null) == "640 root:forgejo" ]]; then ok "$FORGEJO_CONF: 640 root:forgejo"
+    else bad "$FORGEJO_CONF: права $(stat -c '%a %U:%G' "$FORGEJO_CONF" 2>/dev/null || echo нет файла), нужно 640 root:forgejo"; fi
   fi
   if [[ -d /run/systemd/system ]]; then
     if systemctl is-active -q vpnkit-cert.timer; then ok "таймер продления сертификата работает"
@@ -706,6 +748,13 @@ cmd_backup() {
   sqlite3 /var/lib/x-ui/x-ui.db ".backup '$tmp/var/lib/x-ui/x-ui.db'"
   cp -a /etc/vpnkit "$tmp/etc/"
   [[ -f /etc/nginx/vpnkit-stream.conf ]] && cp -a /etc/nginx/vpnkit-stream.conf "$tmp/etc/"
+  # Forgejo: репозитории и данные как есть, база – снимком SQLite.
+  if [[ -n ${GIT_DOMAIN-} && -d $FORGEJO_HOME ]]; then
+    install -d -m 700 "$tmp$FORGEJO_HOME"
+    rsync -a --exclude 'data/forgejo.db*' --exclude log/ "$FORGEJO_HOME/" "$tmp$FORGEJO_HOME/"
+    sqlite3 "$FORGEJO_HOME/data/forgejo.db" ".backup '$tmp$FORGEJO_HOME/data/forgejo.db'"
+    cp -a /etc/forgejo "$tmp/etc/"
+  fi
   out="$BACKUP_DIR/vpnkit-$(date +%Y%m%d-%H%M%S).tar.gz.age"
   (umask 077; tar -czf - -C "$tmp" . | age -r "$recipient" -o "$out")
   # Ротация: оставляем последние $BACKUP_KEEP копий.
@@ -725,7 +774,7 @@ cmd_version() {
   echo "vpnkit: 3X-UI $XUI_VERSION (закреплена), панель сообщает: $(api GET server/status 2>/dev/null | jq -r '.appStats.version // .xray.version // "?"' | clean)"
 }
 
-usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; }
 
 key="${1-} ${2-}"; key=${key,,}
 case $key in
@@ -741,6 +790,7 @@ case $key in
   "rotate "*) shift; cmd_rotate "$@" ;;
   "firewall "*) shift; cmd_firewall "$@" ;;
   "site "*) shift; cmd_site "$@" ;;
+  "git "*) shift; cmd_git "$@" ;;
   "backup "*) shift; cmd_backup "$@" ;;
   "version "*) cmd_version ;;
   *) usage ;;

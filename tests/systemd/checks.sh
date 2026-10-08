@@ -23,6 +23,11 @@ if [[ $phase == main ]]; then
   expect "nginx active" systemctl is-active -q nginx
   expect "nginx enabled" systemctl is-enabled -q nginx
   expect "таймер сертификата активен" systemctl is-active -q vpnkit-cert.timer
+  expect "forgejo active и enabled" bash -c 'systemctl is-active -q forgejo && systemctl is-enabled -q forgejo'
+  expect "forgejo: User=forgejo, ProtectSystem=strict, без capabilities" bash -c \
+    '[[ $(systemctl show forgejo -p User --value) == forgejo && $(systemctl show forgejo -p ProtectSystem --value) == strict && -z $(systemctl show forgejo -p CapabilityBoundingSet --value) ]]'
+  expect "forgejo не может писать в /etc/forgejo" \
+    bash -c "nsenter -t $(systemctl show forgejo -p MainPID --value) -m -- runuser -u forgejo -- touch /etc/forgejo/probe 2>/dev/null; ! test -e /etc/forgejo/probe"
   expect "User=xui" test "$(prop User)" = xui
   expect "NoNewPrivileges" test "$(prop NoNewPrivileges)" = yes
   expect "ProtectSystem=strict" test "$(prop ProtectSystem)" = strict
@@ -41,7 +46,7 @@ if [[ $phase == main ]]; then
   rules() { nft list table inet vpnkit_fw 2>/dev/null; }
   vpnctl firewall apply >/dev/null
   expect "таблица vpnkit_fw загружена, политика drop" bash -c "nft list table inet vpnkit_fw | grep -q 'policy drop'"
-  expect "открыты SSH, 80, 443/tcp и 443/udp" bash -c "nft list table inet vpnkit_fw | grep -q 'tcp dport { 22, 80, 443 }' && nft list table inet vpnkit_fw | grep -q 'udp dport 443'"
+  expect "открыты SSH, 80, 443/tcp, SSH Forgejo 2222 и 443/udp" bash -c "nft list table inet vpnkit_fw | grep -q 'tcp dport { 22, 80, 443, 2222 }' && nft list table inet vpnkit_fw | grep -q 'udp dport 443'"
   expect "nftables.conf ведёт vpnkit, исходный сохранён" bash -c 'grep -q "table inet vpnkit_fw" /etc/nftables.conf && test -f /etc/nftables.conf.orig'
   vpnctl firewall open 8443/tcp >/dev/null
   expect "open 8443/tcp: порт в правилах и в настройках" bash -c "nft list table inet vpnkit_fw | grep -q 8443 && grep -qx 'EXTRA_TCP=8443' /etc/vpnkit/vpnkit.env"
@@ -68,6 +73,7 @@ else
   expect "x-ui поднялась сама" eventually 30 systemctl is-active -q x-ui
   expect "nginx поднялся сам" systemctl is-active -q nginx
   expect "carol на месте" bash -c 'vpnctl user list | grep -q "^carol"'
+  expect "forgejo поднялся сам" eventually 30 systemctl is-active -q forgejo
   expect "check после перезагрузки" check_ok
   expect "firewall поднялся после перезагрузки" bash -c "nft list table inet vpnkit_fw | grep -q 'policy drop'"
 fi
