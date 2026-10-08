@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # game-push.sh – выкладывает сборки игры одной командой: КАТАЛОГ/web – на сайт,
-# КАТАЛОГ/android/*.apk – в магазин (через site-push.sh). Часть, которая не изменилась
+# КАТАЛОГ/android/*.apk и КАТАЛОГ/windows/*.exe – в магазин (через site-push.sh). Часть, которая не изменилась
 # (SHA256 файлов совпадают с текущим релизом на сервере), пропускается – одинаковые
 # релизы не вытесняют прежние, к которым можно откатиться. Выкладывается чистая копия:
-# без служебных *.import Godot и без отладочных APK (debug в имени).
+# без служебных *.import Godot и без отладочных сборок (debug в имени).
 #
 #   tools/game-push.sh КАТАЛОГ-ИГРЫ [root@СЕРВЕР]
 #
@@ -15,14 +15,14 @@ GAME=${1:?каталог игры с web/ и/или android/}
 HOST=${2:-${VPNKIT_HOST:?укажите сервер: root@IP вторым аргументом или в VPNKIT_HOST}}
 read -ra SSH_OPTS <<<"${VPNKIT_SSH:-}"
 
-[[ -f $GAME/web/index.html ]] || compgen -G "$GAME/android/*.apk" >/dev/null ||
-  { echo "В $GAME нет web/index.html и android/*.apk" >&2; exit 1; }
+[[ -f $GAME/web/index.html ]] || compgen -G "$GAME/android/*.apk" >/dev/null || compgen -G "$GAME/windows/*.exe" >/dev/null ||
+  { echo "В $GAME нет web/index.html, android/*.apk и windows/*.exe" >&2; exit 1; }
 STAGE=$(mktemp -d); trap 'rm -rf -- "$STAGE"' EXIT
 if [[ -f $GAME/web/index.html ]]; then rsync -a --exclude '*.import' "$GAME/web/" "$STAGE/web/"; fi
-for f in "$GAME"/android/*.apk; do
+for f in "$GAME"/android/*.apk "$GAME"/windows/*.exe; do
   [[ -f $f ]] || continue
   if [[ ${f##*/} == *[Dd]ebug* ]]; then echo "==> пропускаю отладочную сборку ${f##*/}"; continue; fi
-  install -D -m 644 "$f" "$STAGE/android/${f##*/}"
+  install -D -m 644 "$f" "$STAGE/store/${f##*/}"
 done
 
 # Список «sha256  путь» всех файлов каталога – локально и на сервере одной командой.
@@ -38,12 +38,12 @@ if [[ -d $STAGE/web ]]; then
     "$HERE/site-push.sh" "$STAGE/web" "$HOST"; pushed=1
   fi
 fi
-if [[ -d $STAGE/android ]]; then
-  # В магазине сравниваются только APK: страницу скачивания сервер пишет сам.
-  if [[ $(local_list "$STAGE/android" | grep '\.apk$') == "$(remote_list /var/www/vpnkit-store/current | grep '\.apk$')" ]]; then
-    echo "==> Магазин: APK в $GAME/android не изменились – пропускаю"
+if [[ -d $STAGE/store ]]; then
+  # В магазине сравниваются только сборки: страницу скачивания сервер пишет сам.
+  if [[ $(local_list "$STAGE/store" | grep -E '\.(apk|exe)$') == "$(remote_list /var/www/vpnkit-store/current | grep -E '\.(apk|exe)$')" ]]; then
+    echo "==> Магазин: сборки Android и Windows не изменились – пропускаю"
   else
-    "$HERE/site-push.sh" --store "$STAGE/android" "$HOST"; pushed=1
+    "$HERE/site-push.sh" --store "$STAGE/store" "$HOST"; pushed=1
   fi
 fi
 if [[ $pushed == 0 ]]; then echo "Нечего выкладывать: на сервере те же сборки."; fi

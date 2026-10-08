@@ -112,26 +112,28 @@ cert_domains() { # домены общего сертификата: сайт, �
   local d; for d in ${SITE_DOMAINS-} ${STORE_DOMAIN-} ${GIT_DOMAIN-}; do echo "$d"; done
 }
 
-# store_page КАТАЛОГ – index.html со ссылками на *.apk каталога: имя, размер, SHA256.
-# Без APK – страница «скоро». Имена файлов – только [A-Za-z0-9._-], в HTML они идут как есть.
+# store_page КАТАЛОГ – index.html со ссылками на сборки каталога: *.apk (Android) и *.exe
+# (Windows) – имя, размер, SHA256. Без сборок – страница «скоро». Имена файлов – только
+# [A-Za-z0-9._-], в HTML они идут как есть.
 store_page() {
-  local dir=$1 f n size sum items=""
-  for f in "$dir"/*.apk; do
+  local dir=$1 f n os size sum items=""
+  for f in "$dir"/*.apk "$dir"/*.exe; do
     [[ -f $f ]] || continue
     n=${f##*/}
+    if [[ $n == *.apk ]]; then os=Android; else os=Windows; fi
     [[ $n =~ ^[A-Za-z0-9._-]+$ ]] || die "Имя $n: допустимы только латиница, цифры, . _ -"
     size=$(numfmt --to=iec --suffix=B --format=%.1f "$(stat -c %s "$f")")
     sum=$(sha256sum "$f" | cut -d' ' -f1)
-    items+="<div class=\"apk\"><a class=\"btn\" href=\"$n\" download>Download</a>
+    items+="<div class=\"apk\"><a class=\"btn\" href=\"$n\" download>Download for $os</a>
 <p class=\"name\">$n · $size</p><p class=\"sum\">SHA-256: $sum</p></div>
 "
   done
-  [[ -n $items ]] || items='<p>The Android build is coming soon.</p>'
+  [[ -n $items ]] || items='<p>Builds for Android and Windows are coming soon.</p>'
   cat >"$dir/index.html" <<HTML
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Download for Android</title>
+<title>Download</title>
 <style>
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
 font:16px/1.5 system-ui,sans-serif;background:#111;color:#eee}
@@ -140,7 +142,7 @@ main{max-width:36rem;padding:2rem 1rem;text-align:center}
 text-decoration:none;font-weight:600}
 .apk{margin:2rem 0}.name{margin:.6rem 0 0}.sum{font:12px monospace;color:#999;word-break:break-all}
 </style></head>
-<body><main><h1>Download for Android</h1>
+<body><main><h1>Download</h1>
 $items</main></body></html>
 HTML
 }

@@ -401,7 +401,7 @@ cmd_rotate() {
 # Релизы сайта в $SITE_DIR/releases/<время>, /var/www/vpnkit – ссылка на текущий; смена –
 # атомарной подменой ссылки. Хранятся default и три последних своих релиза.
 # С --store то же для магазина: $STORE_DIR/releases, ссылка $STORE_DIR/current; в релизе –
-# файлы .apk, страницу скачивания (имя, размер, SHA256) vpnctl пишет сам, если нет своей.
+# сборки .apk и .exe, страницу скачивания (имя, размер, SHA256) vpnctl пишет сам, если нет своей.
 SITE_DIR=/var/www/vpnkit-site; SITE_LINK=/var/www/vpnkit; SITE_KEEP=3; SITE_NAME=Сайт
 
 site_current() { basename "$(readlink -f "$SITE_LINK")"; }
@@ -426,9 +426,9 @@ cmd_site() {
       cur=$(site_current); echo "Текущий релиз: $cur"
       echo "Свои релизы: $(site_releases | tr '\n' ' ')" ;;
     deploy)
-      local src=${2-} apks=("${2-}"/*.apk)
+      local src=${2-} builds; builds=$(compgen -G "${2-}/*.apk"; compgen -G "${2-}/*.exe") || true
       if [[ $SITE_DIR == "$STORE_DIR" ]]; then
-        [[ -d $src && ( -f $src/index.html || -f ${apks[0]} ) ]] || die "vpnctl site --store deploy КАТАЛОГ – в каталоге нужен .apk или index.html"
+        [[ -d $src && ( -f $src/index.html || -n $builds ) ]] || die "vpnctl site --store deploy КАТАЛОГ – в каталоге нужен .apk, .exe или index.html"
       else
         [[ -d $src && -f $src/index.html ]] || die "vpnctl site deploy КАТАЛОГ – в каталоге нужен index.html"
       fi

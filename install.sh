@@ -884,7 +884,7 @@ server {
 }"
 fi
 if [[ -n $STORE_DOMAIN ]]; then
-  # Магазин: страница и APK. APK – со своим типом и как вложение; кэш – только у APK
+  # Магазин: страница и сборки. APK и EXE – со своим типом и как вложение; кэш – только у них
   # (имя файла меняется с версией), страница – всегда свежая.
   store_server="
 server {
@@ -906,6 +906,13 @@ server {
     location ~* \\.apk\$ {
         types { }
         default_type application/vnd.android.package-archive;
+        add_header X-Content-Type-Options \"nosniff\" always;
+        add_header Content-Disposition \"attachment\" always;
+        try_files \$uri =404;
+    }
+    location ~* \\.exe\$ {
+        types { }
+        default_type application/vnd.microsoft.portable-executable;
         add_header X-Content-Type-Options \"nosniff\" always;
         add_header Content-Disposition \"attachment\" always;
         try_files \$uri =404;

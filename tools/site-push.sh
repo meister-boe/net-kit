@@ -5,7 +5,7 @@
 #
 #   tools/site-push.sh [--store] КАТАЛОГ [root@СЕРВЕР]
 #
-# --store – в магазин (STORE_DOMAIN): каталог с .apk, страницу скачивания сервер сделает
+# --store – в магазин (STORE_DOMAIN): каталог с .apk и/или .exe, страницу скачивания сервер сделает
 # сам (имя, размер, SHA256), если в каталоге нет своего index.html.
 # Сервер по умолчанию – из VPNKIT_HOST; параметры ssh – из VPNKIT_SSH, например:
 #   VPNKIT_HOST=root@203.0.113.10 VPNKIT_SSH="-i ~/.ssh/key -o IdentitiesOnly=yes" tools/site-push.sh ./web
@@ -13,13 +13,14 @@ set -Eeuo pipefail
 
 STORE=""
 if [[ ${1-} == --store ]]; then STORE=--store; shift; fi
-SRC=${1:?каталог сайта (с index.html) или магазина (с .apk)}
+SRC=${1:?каталог сайта (с index.html) или магазина (с .apk/.exe)}
 HOST=${2:-${VPNKIT_HOST:?укажите сервер: root@IP вторым аргументом или в VPNKIT_HOST}}
 read -ra SSH_OPTS <<<"${VPNKIT_SSH:-}"
 INCOMING=/var/www/vpnkit-site/incoming
 
 if [[ -n $STORE ]]; then
-  compgen -G "$SRC/*.apk" >/dev/null || [[ -f $SRC/index.html ]] || { echo "В $SRC нет .apk" >&2; exit 1; }
+  compgen -G "$SRC/*.apk" >/dev/null || compgen -G "$SRC/*.exe" >/dev/null || [[ -f $SRC/index.html ]] ||
+    { echo "В $SRC нет .apk и .exe" >&2; exit 1; }
 else
   [[ -f $SRC/index.html ]] || { echo "В $SRC нет index.html" >&2; exit 1; }
 fi

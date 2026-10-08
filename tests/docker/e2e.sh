@@ -126,9 +126,11 @@ expect "до выкладки – страница «скоро»" bash -c "$(de
 mkdir -p /tmp/store1 /tmp/store-bad
 head -c 300000 /dev/urandom >/tmp/store1/brick-racing-1.0.apk
 apk_sum=$(sha256sum /tmp/store1/brick-racing-1.0.apk | cut -d' ' -f1)
+head -c 100000 /dev/urandom >/tmp/store1/BrickRacing.exe
 vpnctl site --store deploy /tmp/store1 >/dev/null
 expect "страница: имя, размер и SHA256 APK" bash -c "$(declare -f st); p=\$(st https://store.game.test/); grep -q 'href=\"brick-racing-1.0.apk\"' <<<\"\$p\" && grep -q '293.0KB' <<<\"\$p\" && grep -q $apk_sum <<<\"\$p\""
 expect "APK: тип Android и вложение" bash -c "$(declare -f st); h=\$(st -D - -o /dev/null https://store.game.test/brick-racing-1.0.apk); grep -qi '^content-type: application/vnd.android.package-archive' <<<\"\$h\" && grep -qi '^content-disposition: attachment' <<<\"\$h\""
+expect "Windows: кнопка, тип EXE и вложение" bash -c "$(declare -f st); grep -q 'Download for Windows' <<<\"\$(st https://store.game.test/)\" && h=\$(st -D - -o /dev/null https://store.game.test/BrickRacing.exe); grep -qi '^content-type: application/vnd.microsoft.portable-executable' <<<\"\$h\" && grep -qi '^content-disposition: attachment' <<<\"\$h\""
 expect "APK скачивается без искажений" bash -c "$(declare -f st); [[ \$(st https://store.game.test/brick-racing-1.0.apk | sha256sum | cut -d' ' -f1) == $apk_sum ]]"
 expect "игра на game.test не задета" bash -c 'curl -sk --resolve game.test:443:127.0.0.1 https://game.test/ | grep -q "Coming soon"'
 expect "check видит домен магазина" bash -c 'vpnctl check | grep -q "store.game.test указывает на 127.0.0.1"'
