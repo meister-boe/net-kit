@@ -10,6 +10,7 @@
 #   vpnctl check
 #   vpnctl cert [renew [--now] | sync]
 #   vpnctl rotate [-y]
+#   vpnctl firewall [apply | open ПОРТ/tcp|udp | close ПОРТ/tcp|udp]
 #   vpnctl backup [--recipient age1...]
 #   vpnctl version
 #
@@ -326,6 +327,82 @@ cmd_rotate() {
   say "Ключи REALITY обновлены. Пользователям – обновить подписку (ссылка прежняя)."
 }
 
+# ---------- firewall ----------
+
+# Своя таблица nftables inet vpnkit_fw: входящие – только SSH (порты из sshd -T), 80/tcp,
+# 443/tcp+udp и дополнительные порты модулей (EXTRA_TCP, EXTRA_UDP). Без flush ruleset –
+# чужие таблицы (Docker и т. п.) не трогаются. Чужой /etc/nftables.conf с правилами – не
+# перезаписывается.
+NFT_CONF=/etc/nftables.conf
+
+ssh_ports() { sshd -T 2>/dev/null | awk '$1 == "port" {print $2}' | sort -un | tr '\n' ' '; }
+port_list() { tr ' ' '\n' <<<"$*" | grep -E '^[0-9]+$' | sort -un | paste -sd, | sed 's/,/, /g'; }
+
+render_firewall() {
+  local tcp udp
+  tcp=$(port_list "$(ssh_ports) 80 443 ${EXTRA_TCP-}")
+  udp=$(port_list "443 ${EXTRA_UDP-}")
+  cat <<NFT
+#!/usr/sbin/nft -f
+# vpnkit: входящие только на нужные порты. Файл ведёт vpnctl firewall – правьте порты им
+# (vpnctl firewall open/close), а не руками. Своя таблица, без flush ruleset.
+table inet vpnkit_fw {}
+delete table inet vpnkit_fw
+table inet vpnkit_fw {
+  chain input {
+    type filter hook input priority filter; policy drop;
+    ct state established,related accept
+    ct state invalid drop
+    iif lo accept
+    meta l4proto { icmp, ipv6-icmp } accept
+    tcp dport { $tcp } accept
+    udp dport { $udp } accept
+  }
+}
+NFT
+}
+
+firewall_apply() {
+  command -v nft >/dev/null || die "Нет nft (пакет nftables)"
+  [[ -n $(ssh_ports) ]] || die "Не удалось узнать порт SSH (sshd -T) – firewall не применяю, чтобы не закрыть вход"
+  if [[ -f $NFT_CONF ]] && ! grep -q 'table inet vpnkit_fw' "$NFT_CONF" && grep -qE '\bdport\b|\bsaddr\b' "$NFT_CONF"; then
+    die "В $NFT_CONF уже есть свои правила – vpnkit их не трогает. Откройте порты в нём сами."
+  fi
+  local tmp; tmp=$(mktemp)
+  render_firewall >"$tmp"
+  nft -c -f "$tmp" || { rm -f "$tmp"; die "nft не принял правила – firewall не изменён"; }
+  if [[ -f $NFT_CONF ]] && ! grep -q 'table inet vpnkit_fw' "$NFT_CONF" && [[ ! -e $NFT_CONF.orig ]]; then
+    cp -a "$NFT_CONF" "$NFT_CONF.orig"
+  fi
+  if ! cmp -s "$tmp" "$NFT_CONF" || ! nft list table inet vpnkit_fw >/dev/null 2>&1; then
+    install -m 755 "$tmp" "$NFT_CONF"
+    nft -f "$NFT_CONF"
+    say "Firewall: входящие – tcp $(port_list "$(ssh_ports) 80 443 ${EXTRA_TCP-}"); udp $(port_list "443 ${EXTRA_UDP-}")"
+  fi
+  rm -f "$tmp"
+  if [[ -d /run/systemd/system ]]; then systemctl enable -q nftables 2>/dev/null || true; fi
+}
+
+cmd_firewall() {
+  local spec port proto var
+  case ${1-} in
+    "")
+      if [[ ${FIREWALL-} == yes ]]; then echo "Firewall ведёт vpnkit ($NFT_CONF):"; else echo "Firewall vpnkit выключен (install.sh --firewall). Был бы таким:"; fi
+      render_firewall | grep -E 'dport' ;;
+    apply) FIREWALL=yes; firewall_apply; write_env "$VPNKIT_ENV" "${VPNKIT_KEYS[@]}" BACKUP_RECIPIENT ;;
+    open|close)
+      spec=${2-}; [[ $spec =~ ^([0-9]{1,5})/(tcp|udp)$ ]] || die "vpnctl firewall $1 ПОРТ/tcp|udp"
+      port=${BASH_REMATCH[1]}; proto=${BASH_REMATCH[2]}
+      ((port >= 1 && port <= 65535)) || die "Порт вне 1–65535"
+      var=EXTRA_${proto^^}
+      if [[ $1 == open ]]; then printf -v "$var" '%s' "$(port_list "${!var-} $port" | tr -d ',')"
+      else printf -v "$var" '%s' "$(tr ' ' '\n' <<<"${!var-}" | grep -vx "$port" | paste -sd' ')"; fi
+      write_env "$VPNKIT_ENV" "${VPNKIT_KEYS[@]}" BACKUP_RECIPIENT
+      if [[ ${FIREWALL-} == yes ]]; then firewall_apply; else note "firewall vpnkit выключен – порт учтён только в check"; fi ;;
+    *) die "vpnctl firewall [apply | open ПОРТ/tcp|udp | close ПОРТ/tcp|udp]" ;;
+  esac
+}
+
 # ---------- проверка ----------
 
 BAD=0
@@ -389,11 +466,15 @@ cmd_check() {
   # Исключение: UDP-сокеты Xray на эфемерных портах – исходящие (клиентский UDP через VPN:
   # DNS, QUIC, звонки), а не службы; входящие на них режет firewall.
   local lo hi; read -r lo hi </proc/sys/net/ipv4/ip_local_port_range
-  extra=$(ss -Hltunp | awk -v lo="$lo" -v hi="$hi" '$5 !~ /^(127\.0\.0\.1|\[::1\]):/ && $0 !~ /"sshd/ {
+  extra=$(ss -Hltunp | awk -v lo="$lo" -v hi="$hi" -v et=" ${EXTRA_TCP-} " -v eu=" ${EXTRA_UDP-} " '$5 !~ /^(127\.0\.0\.1|\[::1\]):/ && $0 !~ /"sshd/ {
       n = split($5, a, ":"); p = a[n]
       if ($1 == "udp" && $0 ~ /"xray-linux/ && p + 0 >= lo && p + 0 <= hi) next
-      if (!(p == 443 || ($1 == "tcp" && p == 80))) print $1 " " $5 " " $7 }' | sort -u)
-  if [[ -z $extra ]]; then ok "наружу слушают только 80/tcp, 443/tcp+udp и SSH"
+      if (!(p == 443 || ($1 == "tcp" && p == 80) || ($1 == "tcp" && index(et, " " p " ")) || ($1 == "udp" && index(eu, " " p " ")))) print $1 " " $5 " " $7 }' | sort -u)
+  if [[ ${FIREWALL-} == yes ]]; then
+    if nft list table inet vpnkit_fw >/dev/null 2>&1; then ok "firewall vpnkit загружен"
+    else bad "firewall vpnkit не загружен: vpnctl firewall apply"; fi
+  fi
+  if [[ -z $extra ]]; then ok "наружу слушают только 80/tcp, 443/tcp+udp, SSH${EXTRA_TCP:+ и tcp $EXTRA_TCP}${EXTRA_UDP:+ udp $EXTRA_UDP}"
   else bad "лишние внешние порты: $(tr '\n' ';' <<<"$extra")"; fi
 
   if nginx -t -q 2>/dev/null; then ok "конфиг nginx корректен"; else bad "nginx -t не проходит"; fi
@@ -522,6 +603,7 @@ case $key in
   "check "*) cmd_check ;;
   "cert "*) shift; cmd_cert "$@" ;;
   "rotate "*) shift; cmd_rotate "$@" ;;
+  "firewall "*) shift; cmd_firewall "$@" ;;
   "backup "*) shift; cmd_backup "$@" ;;
   "version "*) cmd_version ;;
   *) usage ;;

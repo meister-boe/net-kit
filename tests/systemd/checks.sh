@@ -34,6 +34,20 @@ if [[ $phase == main ]]; then
   expect "в журнале нет ошибок (кроме закрытия сокета XHTTP при перезапуске)" bash -c \
     '! journalctl -u x-ui --no-pager -p err -q | grep -v "failed to serve HTTP for XHTTP > accept tcp .*: use of closed network connection" | grep -q .'
 
+  printf '\n\033[1m--- systemd: firewall vpnkit\033[0m\n'
+  rules() { nft list table inet vpnkit_fw 2>/dev/null; }
+  vpnctl firewall apply >/dev/null
+  expect "таблица vpnkit_fw загружена, политика drop" bash -c "nft list table inet vpnkit_fw | grep -q 'policy drop'"
+  expect "открыты SSH, 80, 443/tcp и 443/udp" bash -c "nft list table inet vpnkit_fw | grep -q 'tcp dport { 22, 80, 443 }' && nft list table inet vpnkit_fw | grep -q 'udp dport 443'"
+  expect "nftables.conf ведёт vpnkit, исходный сохранён" bash -c 'grep -q "table inet vpnkit_fw" /etc/nftables.conf && test -f /etc/nftables.conf.orig'
+  vpnctl firewall open 8443/tcp >/dev/null
+  expect "open 8443/tcp: порт в правилах и в настройках" bash -c "nft list table inet vpnkit_fw | grep -q 8443 && grep -qx 'EXTRA_TCP=8443' /etc/vpnkit/vpnkit.env"
+  vpnctl firewall close 8443/tcp >/dev/null
+  expect "close 8443/tcp: порт убран" bash -c "! nft list table inet vpnkit_fw | grep -q 8443"
+  expect "неверный порт отклоняется" bash -c '! vpnctl firewall open 99999/tcp 2>/dev/null && ! vpnctl firewall open 80/sctp 2>/dev/null'
+  expect "check видит firewall" bash -c 'vpnctl check | grep -q "firewall vpnkit загружен"'
+  expect "повторный apply ничего не меняет" bash -c '! vpnctl firewall apply | grep -q "Firewall:"'
+
   printf '\n\033[1m--- systemd: перезапуск службы\033[0m\n'
   systemctl restart x-ui
   expect "check после restart x-ui" eventually 30 vpnctl check
@@ -52,6 +66,7 @@ else
   expect "nginx поднялся сам" systemctl is-active -q nginx
   expect "carol на месте" bash -c 'vpnctl user list | grep -q "^carol"'
   expect "check после перезагрузки" eventually 30 vpnctl check
+  expect "firewall поднялся после перезагрузки" bash -c "nft list table inet vpnkit_fw | grep -q 'policy drop'"
 fi
 
 printf '\033[32m\033[1msystemd (%s): пройдено %d\033[0m\n' "$phase" "$PASS"

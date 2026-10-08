@@ -160,9 +160,16 @@ expect "alice удалена" test "$(field alice email)" = null
 step "Повторная установка"
 inb=$(grep '^INBOUND_ID=' /etc/vpnkit/vpnkit.env)
 xray_pid() { pgrep -u xui -f '^/var/lib/x-ui/bin/xray-linux' | head -1; }
-pid_before=$(xray_pid)
+# Панель сама перезапускает Xray по отложенному флагу после прошлых шагов (удаление,
+# ротация) – ждём, пока PID 15 с не меняется, чтобы мерить только установщик.
+pid_before=$(xray_pid); stable=0
+for _ in $(seq 60); do
+  sleep 1; p=$(xray_pid)
+  if [[ $p == "$pid_before" ]]; then stable=$((stable + 1)); [[ $stable -ge 15 ]] && break; else pid_before=$p; stable=0; fi
+done
 inst --ip 127.0.0.1 >/tmp/reinstall.out
-expect "повторная установка не перезапускает Xray (PID $pid_before)" test "$(xray_pid)" = "$pid_before"
+expect "повторная установка не перезапускает Xray (PID $pid_before)" bash -c \
+  '[[ $(pgrep -u xui -f "^/var/lib/x-ui/bin/xray-linux" | head -1) == "$0" ]] || { grep -E "^(==>|!)" /tmp/reinstall.out; false; }' "$pid_before"
 expect "повторная установка не переписывает подключения" bash -c '! grep -q "защита REALITY" /tmp/reinstall.out'
 expect "подключение не задвоилось" test "$(grep '^INBOUND_ID=' /etc/vpnkit/vpnkit.env)" = "$inb"
 expect "check после повтора" bash -c 'vpnctl check >/tmp/check.out 2>&1 || { grep -E "✗|Проблем" /tmp/check.out; false; }'

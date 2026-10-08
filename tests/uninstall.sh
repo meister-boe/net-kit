@@ -71,6 +71,9 @@ expect "нет /var/log/x-ui" test ! -e /var/log/x-ui
 expect "нет пользователя xui" bash -c '! id xui >/dev/null 2>&1'
 expect "нет /opt/3x-ui" test ! -e /opt/3x-ui
 expect "нет кэша архива" test ! -e /var/cache/vpnkit
+if has_systemd; then
+  expect "purge снял firewall vpnkit" bash -c '! nft list table inet vpnkit_fw >/dev/null 2>&1 && ! grep -qs vpnkit_fw /etc/nftables.conf'
+fi
 
 step "Установка начисто после purge – с --vless-enc"
 inst --ip 127.0.0.1 --vless-enc >/dev/null

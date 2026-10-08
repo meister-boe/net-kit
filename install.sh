@@ -3,7 +3,7 @@
 # VLESS+REALITY на 127.0.0.1 и nginx на 443, который пропускает к нему трафик.
 #
 #   sudo ./install.sh [--ip ПУБЛИЧНЫЙ_IP] [--sni addons.mozilla.org] [--xhttp-sni www.samsung.com]
-#                     [--mtproto-sni www.cloudflare.com] [--vless-enc]
+#                     [--mtproto-sni www.cloudflare.com] [--vless-enc] [--firewall]
 #                     [--no-acme] [--offline-dir КАТАЛОГ]
 #
 # Подключения: VLESS+REALITY (TCP) и VLESS+XHTTP+REALITY за nginx на 443 по разным SNI,
@@ -54,7 +54,7 @@ XUI_ENVS=("XUI_DB_FOLDER=$XUI_HOME" "XUI_BIN_FOLDER=$XUI_HOME/bin" "XUI_LOG_FOLD
 
 # ---------- параметры ----------
 
-ARG_VLESS_ENC=no ARG_IP="" ARG_SNI="" ARG_XHTTP_SNI="" ARG_MTP_SNI="www.cloudflare.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
+ARG_VLESS_ENC=no ARG_FIREWALL=no ARG_IP="" ARG_SNI="" ARG_XHTTP_SNI="" ARG_MTP_SNI="www.cloudflare.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
 while [[ $# -gt 0 ]]; do
   case $1 in
     --ip) ARG_IP=${2-}; shift 2 ;;
@@ -62,6 +62,7 @@ while [[ $# -gt 0 ]]; do
     --xhttp-sni) ARG_XHTTP_SNI=${2-}; shift 2 ;;
     --mtproto-sni) ARG_MTP_SNI=${2-}; shift 2 ;;
     --vless-enc) ARG_VLESS_ENC=yes; shift ;;
+    --firewall) ARG_FIREWALL=yes; shift ;;
     --offline-dir) ARG_OFFLINE=${2-}; shift 2 ;;
     --no-acme) NO_ACME=yes; shift ;;
     --uninstall) MODE=uninstall; shift ;;
@@ -182,6 +183,11 @@ uninstall() {
 
   if [[ $PURGE == yes ]]; then
     rm -rf -- "$XUI_HOME" "$XUI_LOG" /etc/vpnkit "$CACHE"
+    # Firewall vpnkit: снимаем свою таблицу и возвращаем исходный nftables.conf.
+    if grep -qs "table inet vpnkit_fw" /etc/nftables.conf; then
+      nft delete table inet vpnkit_fw 2>/dev/null || true
+      if [[ -f /etc/nftables.conf.orig ]]; then mv -f /etc/nftables.conf.orig /etc/nftables.conf; else rm -f /etc/nftables.conf; fi
+    fi
     id xui >/dev/null 2>&1 && userdel xui
     say "vpnkit удалён полностью."
   else
@@ -196,7 +202,7 @@ if [[ $MODE == uninstall ]]; then uninstall; exit 0; fi
 
 # ---------- пакеты и пользователь ----------
 
-PKGS=(ca-certificates curl jq openssl iproute2 nginx libnginx-mod-stream qrencode age sqlite3)
+PKGS=(ca-certificates curl jq openssl iproute2 nginx libnginx-mod-stream qrencode age sqlite3 nftables)
 # Пакеты уже стоят (повторная установка) – apt не трогаем: быстрее и без зеркал.
 if dpkg-query -W -f='${Status}\n' "${PKGS[@]}" 2>/dev/null | grep -vqx 'install ok installed' ||
    (( $(dpkg-query -W -f='${Status}\n' "${PKGS[@]}" 2>/dev/null | wc -l) < ${#PKGS[@]} )); then
@@ -292,6 +298,9 @@ MTP_SNI=${MTP_SNI:-$ARG_MTP_SNI}
 [[ $MTP_SNI != "$REALITY_SNI" && $MTP_SNI != "$XHTTP_SNI" ]] || die "SNI MTProto должен отличаться от SNI REALITY и XHTTP"
 [[ $ARG_VLESS_ENC == yes ]] && VLESS_ENC=yes
 VLESS_ENC=${VLESS_ENC:-no}
+# Firewall: по флагу, либо если таблица vpnkit_fw уже стоит (её принимаем под управление).
+if [[ $ARG_FIREWALL == yes ]] || grep -qs 'table inet vpnkit_fw' /etc/nftables.conf; then FIREWALL=yes; fi
+FIREWALL=${FIREWALL:-no}
 NGINX_DEFAULT_OFF=${NGINX_DEFAULT_OFF:-no}
 if [[ -n $ARG_IP ]]; then
   PUBLIC_IP=$ARG_IP
@@ -636,6 +645,8 @@ else
   if pgrep -x nginx >/dev/null; then nginx -s reload; else nginx; fi
 fi
 wait_port 443 10 || die "nginx не слушает 443"
+
+if [[ $FIREWALL == yes ]]; then /usr/local/sbin/vpnctl firewall apply; fi
 
 if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
   ufw allow 443/tcp >/dev/null && ufw allow 443/udp >/dev/null && ufw allow 80/tcp >/dev/null &&
