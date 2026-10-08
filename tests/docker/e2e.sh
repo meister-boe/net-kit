@@ -16,11 +16,13 @@ api_list() { # сырой список клиентов через vpnctl-биб
   bash -c '. /opt/vpnkit/lib/common.sh; read_env "$VPNKIT_ENV" "${VPNKIT_KEYS[@]}"; api GET clients/list' |
     jq -c 'if type == "array" then . else .clients end'
 }
+# eventually СЕКУНД команда... – ждёт, пока команда не пройдёт (nginx -s reload асинхронный и т. п.).
+eventually() { local t=$1; shift; for _ in $(seq "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 field() { api_list | jq -r --arg e "$1" "map(select(.email == \$e))[0].$2"; }
 
 step "Установка"
 # Домены сайта для теста: в контейнере их «DNS» – /etc/hosts.
-grep -q game.test /etc/hosts || echo "127.0.0.1 game.test www.game.test" >>/etc/hosts
+grep -q game.test /etc/hosts || echo "127.0.0.1 game.test www.game.test store.game.test" >>/etc/hosts
 inst --ip 127.0.0.1 --site-domain game.test --site-domain www.game.test
 expect "vpnctl в PATH" command -v vpnctl
 expect "3X-UI в /opt" test -x /opt/3x-ui/current/x-ui
@@ -113,10 +115,33 @@ expect "без index.html выкладка отклоняется" bash -c '! vp
 vpnctl site default >/dev/null
 expect "заглушка возвращается" bash -c 'curl -sk https://127.0.0.1/ | grep -q "Coming soon"'
 
+step "Магазин: страница скачивания APK"
+st() { curl -sk --resolve store.game.test:443:127.0.0.1 "$@"; }
+expect "без --store-domain магазин не настроен" bash -c '! vpnctl site --store 2>/dev/null'
+inst --ip 127.0.0.1 --store-domain store.game.test >/dev/null
+expect "STORE_DOMAIN сохранён, домены сайта остались" bash -c 'grep -qx STORE_DOMAIN=store.game.test /etc/vpnkit/vpnkit.env && grep -qx "SITE_DOMAINS=game.test www.game.test" /etc/vpnkit/vpnkit.env'
+expect "самоподписанный перевыпущен и покрывает store.game.test" eventually 10 bash -c 'echo | openssl s_client -connect 127.0.0.1:443 -servername store.game.test 2>/dev/null | openssl x509 -noout -ext subjectAltName | grep -q "DNS:store.game.test"'
+expect "game.test в том же сертификате" bash -c 'echo | openssl s_client -connect 127.0.0.1:443 -servername store.game.test 2>/dev/null | openssl x509 -noout -ext subjectAltName | grep -q "DNS:game.test"'
+expect "до выкладки – страница «скоро»" bash -c "$(declare -f st); st https://store.game.test/ | grep -q 'coming soon'"
+mkdir -p /tmp/store1 /tmp/store-bad
+head -c 300000 /dev/urandom >/tmp/store1/brick-racing-1.0.apk
+apk_sum=$(sha256sum /tmp/store1/brick-racing-1.0.apk | cut -d' ' -f1)
+vpnctl site --store deploy /tmp/store1 >/dev/null
+expect "страница: имя, размер и SHA256 APK" bash -c "$(declare -f st); p=\$(st https://store.game.test/); grep -q 'href=\"brick-racing-1.0.apk\"' <<<\"\$p\" && grep -q '293.0KB' <<<\"\$p\" && grep -q $apk_sum <<<\"\$p\""
+expect "APK: тип Android и вложение" bash -c "$(declare -f st); h=\$(st -D - -o /dev/null https://store.game.test/brick-racing-1.0.apk); grep -qi '^content-type: application/vnd.android.package-archive' <<<\"\$h\" && grep -qi '^content-disposition: attachment' <<<\"\$h\""
+expect "APK скачивается без искажений" bash -c "$(declare -f st); [[ \$(st https://store.game.test/brick-racing-1.0.apk | sha256sum | cut -d' ' -f1) == $apk_sum ]]"
+expect "игра на game.test не задета" bash -c 'curl -sk --resolve game.test:443:127.0.0.1 https://game.test/ | grep -q "Coming soon"'
+expect "check видит домен магазина" bash -c 'vpnctl check | grep -q "store.game.test указывает на 127.0.0.1"'
+cp /tmp/store1/brick-racing-1.0.apk "/tmp/store-bad/x y.apk"
+n=$(find /var/www/vpnkit-store/releases -mindepth 1 -maxdepth 1 | wc -l)
+expect "имя APK с пробелом отклоняется, релиз не остаётся" bash -c "! vpnctl site --store deploy /tmp/store-bad 2>/dev/null && [[ \$(find /var/www/vpnkit-store/releases -mindepth 1 -maxdepth 1 | wc -l) == $n ]]"
+expect "каталог без APK и index.html отклоняется" bash -c 'mkdir -p /tmp/empty && ! vpnctl site --store deploy /tmp/empty 2>/dev/null'
+vpnctl site --store default >/dev/null
+expect "магазин возвращается на «скоро»" bash -c "$(declare -f st); st https://store.game.test/ | grep -q 'coming soon'"
+
 # через PORT – запрос через SOCKS на 127.0.0.1:PORT, печатает HTTP-код.
 via() { curl -s -m 20 -o /dev/null -w '%{http_code}' -x "socks5h://127.0.0.1:$1" https://www.google.com/generate_204 || true; }
 # Панель применяет конфиг асинхронно (после add Xray может перезапуститься) – ждём до 20 с.
-eventually() { local t=$1; shift; for _ in $(seq "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 passes() { [[ $(via "$1") == 204 ]]; }
 # Бинарник клиента – тот же Xray из установленного 3X-UI (amd64 или arm64).
 XRAY=$(find /opt/3x-ui/current/bin -name 'xray-linux-*' | head -1)
@@ -204,7 +229,7 @@ for _ in $(seq 60); do
 done
 inst --ip 127.0.0.1 >/tmp/reinstall.out
 expect "повторная установка не перезапускает Xray (PID $pid_before)" bash -c \
-  '[[ $(pgrep -u xui -f "^/var/lib/x-ui/bin/xray-linux" | head -1) == "$0" ]] || { grep -E "^(==>|!)" /tmp/reinstall.out; false; }' "$pid_before"
+  '[[ $(pgrep -u xui -f "^/var/lib/x-ui/bin/xray-linux" | head -1) == "$0" ]] || { grep -E "^(==>|!)" /tmp/reinstall.out; journalctl -u x-ui --no-pager -n 300 2>/dev/null | grep -iE "restart|stop|start" | tail -15; false; }' "$pid_before"
 expect "повторная установка не переписывает подключения" bash -c '! grep -q "защита REALITY" /tmp/reinstall.out'
 expect "подключение не задвоилось" test "$(grep '^INBOUND_ID=' /etc/vpnkit/vpnkit.env)" = "$inb"
 expect "check после повтора" bash -c 'vpnctl check >/tmp/check.out 2>&1 || { grep -E "✗|Проблем" /tmp/check.out; false; }'

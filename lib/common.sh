@@ -92,7 +92,47 @@ REALITY_HARDEN='def harden: .maxTimediff = 90000
 VPNKIT_ENV=${VPNKIT_ENV:-/etc/vpnkit/vpnkit.env}
 VPNKIT_KEYS=(PANEL_PORT PANEL_PATH PANEL_USER PANEL_PASS API_TOKEN PUBLIC_IP REALITY_SNI XRAY_PORT INBOUND_ID
   SUB_PORT SUB_PATH SITE_PORT ACME NGINX_DEFAULT_OFF XHTTP_ID XHTTP_PORT XHTTP_SNI XHTTP_PATH HY2_ID HY2_OBFS
-  MTP_ID MTP_PORT MTP_SNI VLESS_ENC FIREWALL EXTRA_TCP EXTRA_UDP SITE_DOMAINS)
+  MTP_ID MTP_PORT MTP_SNI VLESS_ENC FIREWALL EXTRA_TCP EXTRA_UDP SITE_DOMAINS STORE_DOMAIN)
 VPNKIT_TLS=/etc/vpnkit/tls
 VPNKIT_LEGO=/etc/vpnkit/lego
 SITE_TLS=/etc/vpnkit/tls/site
+# Магазин (страница скачивания APK) – свои релизы в $STORE_DIR/releases, $STORE_DIR/current –
+# ссылка на текущий. Отдаётся на STORE_DOMAIN тем же nginx с сертификатом доменов сайта.
+STORE_DIR=/var/www/vpnkit-store
+
+cert_domains() { # домены общего сертификата сайта: SITE_DOMAINS и STORE_DOMAIN
+  local d; for d in ${SITE_DOMAINS-} ${STORE_DOMAIN-}; do echo "$d"; done
+}
+
+# store_page КАТАЛОГ – index.html со ссылками на *.apk каталога: имя, размер, SHA256.
+# Без APK – страница «скоро». Имена файлов – только [A-Za-z0-9._-], в HTML они идут как есть.
+store_page() {
+  local dir=$1 f n size sum items=""
+  for f in "$dir"/*.apk; do
+    [[ -f $f ]] || continue
+    n=${f##*/}
+    [[ $n =~ ^[A-Za-z0-9._-]+$ ]] || die "Имя $n: допустимы только латиница, цифры, . _ -"
+    size=$(numfmt --to=iec --suffix=B --format=%.1f "$(stat -c %s "$f")")
+    sum=$(sha256sum "$f" | cut -d' ' -f1)
+    items+="<div class=\"apk\"><a class=\"btn\" href=\"$n\" download>Download</a>
+<p class=\"name\">$n · $size</p><p class=\"sum\">SHA-256: $sum</p></div>
+"
+  done
+  [[ -n $items ]] || items='<p>The Android build is coming soon.</p>'
+  cat >"$dir/index.html" <<HTML
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Download for Android</title>
+<style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+font:16px/1.5 system-ui,sans-serif;background:#111;color:#eee}
+main{max-width:36rem;padding:2rem 1rem;text-align:center}
+.btn{display:inline-block;padding:.8rem 2.4rem;border-radius:.5rem;background:#2e7d32;color:#fff;
+text-decoration:none;font-weight:600}
+.apk{margin:2rem 0}.name{margin:.6rem 0 0}.sum{font:12px monospace;color:#999;word-break:break-all}
+</style></head>
+<body><main><h1>Download for Android</h1>
+$items</main></body></html>
+HTML
+}

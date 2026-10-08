@@ -11,7 +11,8 @@
 ```bash
 git clone <ваш репозиторий> vpnkit && cd vpnkit
 ./install.sh --ip 203.0.113.10 [--sni addons.mozilla.org] [--xhttp-sni www.samsung.com] \
-             [--mtproto-sni www.cloudflare.com] [--vless-enc] [--no-acme]
+             [--mtproto-sni www.cloudflare.com] [--vless-enc] [--firewall] [--no-acme] \
+             [--site-domain example.org --site-domain www.example.org] [--store-domain store.example.org]
 ```
 
 | Что | Где |
@@ -88,6 +89,25 @@ VPNKIT_HOST=root@203.0.113.10 VPNKIT_SSH="-i ~/.ssh/key -o IdentitiesOnly=yes" \
 `vpnctl site default` – вернуть заглушку; хранятся три последние версии. Для Godot nginx
 отдаёт заголовки COOP/COEP (многопоточность), сжимает `.wasm`, не кэширует `index.html`
 и service worker; порт 80 переводит на HTTPS (путь проверки Let's Encrypt открыт).
+
+## Домены и магазин APK
+
+`--site-domain` (можно несколько) – тот же сайт на своих доменах, `--store-domain` – отдельный
+поддомен со страницей скачивания Android-сборки. У доменов один общий сертификат Let's Encrypt
+(90 дней, продлевает тот же таймер). Запрашивается он только для доменов, уже указывающих на
+сервер, а добавленный позже домен перевыпускает сертификат сам. До выпуска сертификат
+самоподписанный. Подписка на доменах не отдаётся – только по IP. Повторный `./install.sh`
+без флагов сохраняет домены.
+
+```bash
+VPNKIT_HOST=root@203.0.113.10 VPNKIT_SSH="-i ~/.ssh/key -o IdentitiesOnly=yes" \
+  tools/site-push.sh --store ./build      # каталог с game-1.2.apk
+```
+
+Если в каталоге нет своего `index.html`, сервер пишет страницу сам: кнопка скачивания, имя,
+размер и SHA-256 каждого `.apk` (имена – только латиница, цифры, `. _ -`). APK отдаётся с
+типом `application/vnd.android.package-archive` как вложение. До первой выкладки на домене
+страница «скоро». На сервере: `vpnctl site --store`, `… rollback`, `… default`.
 
 ## Удаление
 

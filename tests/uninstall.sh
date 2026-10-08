@@ -33,6 +33,7 @@ expect "include убран из nginx.conf" bash -c '! grep -q vpnkit-stream /et
 expect "nginx -t проходит" nginx -t -q
 expect "нет сайта vpnkit в nginx" test ! -e /etc/nginx/conf.d/vpnkit.conf
 expect "нет приманки" test ! -e /var/www/vpnkit
+expect "нет магазина" test ! -e /var/www/vpnkit-store
 expect "стандартный сайт nginx возвращён" test -L /etc/nginx/sites-enabled/default
 expect "нет /opt/lego" test ! -e /opt/lego
 expect "база клиентов на месте" test -f /var/lib/x-ui/x-ui.db

@@ -11,7 +11,8 @@
 #   vpnctl cert [renew [--now] | sync]
 #   vpnctl rotate [-y]
 #   vpnctl firewall [apply | open ПОРТ/tcp|udp | close ПОРТ/tcp|udp]
-#   vpnctl site [deploy КАТАЛОГ | rollback | default]   – сайт-приманка (например, веб-игра)
+#   vpnctl site [--store] [deploy КАТАЛОГ | rollback | default] – сайт-приманка (веб-игра)
+#                                          или магазин: страница скачивания APK
 #   vpnctl backup [--recipient age1...]
 #   vpnctl version
 #
@@ -34,6 +35,7 @@ ACME_ROOT=/var/www/vpnkit-acme
 
 [[ $EUID -eq 0 ]] || die "Запустите от root."
 read_env "$VPNKIT_ENV" "${VPNKIT_KEYS[@]}" BACKUP_RECIPIENT
+CERT_DOMAINS=$(cert_domains | paste -sd " " -)
 [[ $INBOUND_ID =~ ^[0-9]+$ ]] || die "В $VPNKIT_ENV нет INBOUND_ID – запустите install.sh"
 
 # ---------- общие проверки ввода ----------
@@ -245,34 +247,43 @@ self_signed() {
 
 # ---------- сертификат доменов сайта ----------
 
-# Домены сайта (SITE_DOMAINS) получают свой сертификат: Let's Encrypt (classic, 90 дней)
+# Домены сайта и магазина (SITE_DOMAINS, STORE_DOMAIN) получают общий свой сертификат: Let's Encrypt (classic, 90 дней)
 # через lego, если ACME включён, иначе самоподписанный. Выпуск – только для доменов, которые
 # уже указывают на этот сервер: неудачные запросы Let's Encrypt ограничивает.
 domain_ip() { getent ahostsv4 "$1" 2>/dev/null | awk 'NR == 1 {print $1}'; }
-site_domains_ready() { # печатает домены, которые смотрят на PUBLIC_IP
-  local d; for d in ${SITE_DOMAINS-}; do [[ $(domain_ip "$d") == "$PUBLIC_IP" ]] && echo "$d"; done
-}
 site_self_signed() {
-  local d san=""; for d in ${SITE_DOMAINS-}; do san+="${san:+,}DNS:$d"; done
+  local d san=""; for d in ${CERT_DOMAINS-}; do san+="${san:+,}DNS:$d"; done
   install -d -m 700 "$SITE_TLS"
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
-    -subj "/CN=${SITE_DOMAINS%% *}" -addext "subjectAltName=$san" \
+    -subj "/CN=${CERT_DOMAINS%% *}" -addext "subjectAltName=$san" \
     -keyout "$SITE_TLS/privkey.pem" -out "$SITE_TLS/fullchain.pem" 2>/dev/null
   chmod 600 "$SITE_TLS/privkey.pem"
 }
 site_cert_covers() { # покрывает ли текущий сертификат все домены
   local d sans; sans=$(openssl x509 -in "$SITE_TLS/fullchain.pem" -noout -ext subjectAltName 2>/dev/null)
-  for d in ${SITE_DOMAINS-}; do grep -q "DNS:$d\b" <<<"$sans" || return 1; done
+  for d in ${CERT_DOMAINS-}; do grep -q "DNS:$d\b" <<<"$sans" || return 1; done
+}
+site_cert_trusted() { # выдан ли сертификат доменов не самим собой
+  local i j; i=$(openssl x509 -in "$SITE_TLS/fullchain.pem" -noout -issuer 2>/dev/null) || return 1
+  j=$(openssl x509 -in "$SITE_TLS/fullchain.pem" -noout -subject 2>/dev/null)
+  [[ ${i#issuer=} != "${j#subject=}" ]]
 }
 site_cert_renew() { # [--now]
-  [[ -n ${SITE_DOMAINS-} ]] || return 0
+  [[ -n ${CERT_DOMAINS-} ]] || return 0
   if [[ $ACME == yes ]]; then
-    local ready d args; mapfile -t ready < <(site_domains_ready)
-    for d in ${SITE_DOMAINS}; do
-      printf '%s\n' "${ready[@]}" | grep -qx "$d" || warn "$d ещё не указывает на $PUBLIC_IP – сертификат для него пока не запрашиваю"
+    # В запрос – домены, указывающие на сервер, и уже бывшие в сертификате: если DNS домена
+    # временно смотрит мимо (прокси регистратора), --force-cert-domains не выкинет его из
+    # сертификата. Не прошла проверка – lego ошибается, и остаётся прежний сертификат.
+    local ready=() d args sans
+    sans=$(openssl x509 -in "$SITE_TLS/fullchain.pem" -noout -ext subjectAltName 2>/dev/null || true)
+    for d in ${CERT_DOMAINS}; do
+      if [[ $(domain_ip "$d") == "$PUBLIC_IP" ]]; then ready+=("$d")
+      elif grep -q "DNS:$d\b" <<<"$sans" && site_cert_trusted; then
+        ready+=("$d"); warn "$d указывает на $(domain_ip "$d" || true), не на $PUBLIC_IP – оставляю в сертификате"
+      else warn "$d ещё не указывает на $PUBLIC_IP – сертификат для него пока не запрашиваю"; fi
     done
     ((${#ready[@]})) || { [[ -f $SITE_TLS/fullchain.pem ]] || site_self_signed; return 0; }
-    args=(run --accept-tos --path "$VPNKIT_LEGO" --http --http.webroot "$ACME_ROOT" --cert.name site
+    args=(run --accept-tos --path "$VPNKIT_LEGO" --http --http.webroot "$ACME_ROOT" --cert.name site --force-cert-domains
       --deploy-hook "/usr/local/sbin/vpnctl cert deploy-site")
     for d in "${ready[@]}"; do args+=(--domains "$d"); done
     [[ ${1-} == --now ]] && args+=(--no-random-sleep)
@@ -290,8 +301,8 @@ cmd_cert() {
       openssl x509 -in "$f" -noout -subject -issuer -enddate -ext subjectAltName 2>/dev/null | clean
       if [[ $ACME == yes ]]; then note "продление: Let's Encrypt через lego, таймер vpnkit-cert"
       else note "самоподписанный: --no-acme или частный IP"; fi
-      if [[ -n ${SITE_DOMAINS-} && -f $SITE_TLS/fullchain.pem ]]; then
-        echo; echo "Домены сайта: $SITE_DOMAINS"
+      if [[ -n ${CERT_DOMAINS-} && -f $SITE_TLS/fullchain.pem ]]; then
+        echo; echo "Домены сайта: $CERT_DOMAINS"
         openssl x509 -in "$SITE_TLS/fullchain.pem" -noout -issuer -enddate 2>/dev/null | clean
       fi ;;
     renew)
@@ -385,13 +396,15 @@ cmd_rotate() {
 
 # Релизы сайта в $SITE_DIR/releases/<время>, /var/www/vpnkit – ссылка на текущий; смена –
 # атомарной подменой ссылки. Хранятся default и три последних своих релиза.
-SITE_DIR=/var/www/vpnkit-site; SITE_LINK=/var/www/vpnkit; SITE_KEEP=3
+# С --store то же для магазина: $STORE_DIR/releases, ссылка $STORE_DIR/current; в релизе –
+# файлы .apk, страницу скачивания (имя, размер, SHA256) vpnctl пишет сам, если нет своей.
+SITE_DIR=/var/www/vpnkit-site; SITE_LINK=/var/www/vpnkit; SITE_KEEP=3; SITE_NAME=Сайт
 
 site_current() { basename "$(readlink -f "$SITE_LINK")"; }
 site_activate() { # релиз
   [[ -d $SITE_DIR/releases/$1 ]] || die "Нет релиза $1"
   ln -sfn "$SITE_DIR/releases/$1" "$SITE_LINK.new" && mv -T "$SITE_LINK.new" "$SITE_LINK"
-  say "Сайт: релиз $1"
+  say "$SITE_NAME: релиз $1"
 }
 site_releases() { # свои релизы, новые первыми
   find "$SITE_DIR/releases" -mindepth 1 -maxdepth 1 -type d ! -name default -printf '%f\n' | sort -r
@@ -399,15 +412,28 @@ site_releases() { # свои релизы, новые первыми
 
 cmd_site() {
   local rel cur
+  if [[ ${1-} == --store ]]; then
+    shift
+    [[ -n ${STORE_DOMAIN-} ]] || die "Магазин не настроен: ./install.sh --store-domain ДОМЕН"
+    SITE_DIR=$STORE_DIR; SITE_LINK=$STORE_DIR/current; SITE_NAME=Магазин
+  fi
   case ${1-} in
     "")
       cur=$(site_current); echo "Текущий релиз: $cur"
       echo "Свои релизы: $(site_releases | tr '\n' ' ')" ;;
     deploy)
-      local src=${2-}; [[ -d $src && -f $src/index.html ]] || die "vpnctl site deploy КАТАЛОГ – в каталоге нужен index.html"
+      local src=${2-} apks=("${2-}"/*.apk)
+      if [[ $SITE_DIR == "$STORE_DIR" ]]; then
+        [[ -d $src && ( -f $src/index.html || -f ${apks[0]} ) ]] || die "vpnctl site --store deploy КАТАЛОГ – в каталоге нужен .apk или index.html"
+      else
+        [[ -d $src && -f $src/index.html ]] || die "vpnctl site deploy КАТАЛОГ – в каталоге нужен index.html"
+      fi
       rel=$(date +%Y%m%d-%H%M%S)
       [[ ! -e $SITE_DIR/releases/$rel ]] || rel="$rel-$$"
       cp -r --no-preserve=mode,ownership "$src" "$SITE_DIR/releases/$rel"
+      if [[ $SITE_DIR == "$STORE_DIR" && ! -f $src/index.html ]]; then
+        (store_page "$SITE_DIR/releases/$rel") || { rm -rf -- "${SITE_DIR:?}/releases/$rel"; exit 1; }
+      fi
       chown -R root:root "$SITE_DIR/releases/$rel"
       find "$SITE_DIR/releases/$rel" -type d -exec chmod 755 {} + -o -type f -exec chmod 644 {} +
       site_activate "$rel"
@@ -421,7 +447,7 @@ cmd_site() {
       [[ -n $rel ]] || die "Нет релиза старше $cur – откатываться некуда (vpnctl site default – заглушка)"
       site_activate "$rel" ;;
     default) site_activate default ;;
-    *) die "vpnctl site [deploy КАТАЛОГ | rollback | default]" ;;
+    *) die "vpnctl site [--store] [deploy КАТАЛОГ | rollback | default]" ;;
   esac
 }
 
@@ -598,10 +624,10 @@ cmd_check() {
   elif [[ $ACME == yes ]]; then bad "Let's Encrypt не выдал сертификат, стоит самоподписанный: vpnctl cert renew --now"
   else note "сертификат самоподписанный (--no-acme или частный IP)"; fi
   local d sf=$SITE_TLS/fullchain.pem
-  for d in ${SITE_DOMAINS-}; do
+  for d in ${CERT_DOMAINS-}; do
     if [[ $(domain_ip "$d") == "$PUBLIC_IP" ]]; then ok "$d указывает на $PUBLIC_IP"; else bad "$d указывает на $(domain_ip "$d" || true) вместо $PUBLIC_IP (DNS)"; fi
   done
-  if [[ -n ${SITE_DOMAINS-} ]]; then
+  if [[ -n ${CERT_DOMAINS-} ]]; then
     if [[ ! -f $sf ]]; then bad "нет сертификата доменов сайта: vpnctl cert renew --now"
     elif ! openssl x509 -in "$sf" -noout -checkend 86400 >/dev/null 2>&1; then bad "сертификат доменов сайта истекает: vpnctl cert renew --now"
     elif ! site_cert_covers; then bad "сертификат сайта покрывает не все домены: vpnctl cert renew --now"
@@ -699,7 +725,7 @@ cmd_version() {
   echo "vpnkit: 3X-UI $XUI_VERSION (закреплена), панель сообщает: $(api GET server/status 2>/dev/null | jq -r '.appStats.version // .xray.version // "?"' | clean)"
 }
 
-usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; }
 
 key="${1-} ${2-}"; key=${key,,}
 case $key in

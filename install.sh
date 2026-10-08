@@ -5,6 +5,7 @@
 #   sudo ./install.sh [--ip ПУБЛИЧНЫЙ_IP] [--sni addons.mozilla.org] [--xhttp-sni www.samsung.com]
 #                     [--mtproto-sni www.cloudflare.com] [--vless-enc] [--firewall]
 #                     [--site-domain example.org --site-domain www.example.org]
+#                     [--store-domain store.example.org]
 #                     [--no-acme] [--offline-dir КАТАЛОГ]
 #
 # Подключения: VLESS+REALITY (TCP) и VLESS+XHTTP+REALITY за nginx на 443 по разным SNI,
@@ -56,7 +57,7 @@ XUI_ENVS=("XUI_DB_FOLDER=$XUI_HOME" "XUI_BIN_FOLDER=$XUI_HOME/bin" "XUI_LOG_FOLD
 
 # ---------- параметры ----------
 
-ARG_VLESS_ENC=no ARG_FIREWALL=no ARG_SITE_DOMAINS="" ARG_IP="" ARG_SNI="" ARG_XHTTP_SNI="" ARG_MTP_SNI="www.cloudflare.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
+ARG_VLESS_ENC=no ARG_FIREWALL=no ARG_SITE_DOMAINS="" ARG_STORE_DOMAIN="" ARG_IP="" ARG_SNI="" ARG_XHTTP_SNI="" ARG_MTP_SNI="www.cloudflare.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
 while [[ $# -gt 0 ]]; do
   case $1 in
     --ip) ARG_IP=${2-}; shift 2 ;;
@@ -68,6 +69,9 @@ while [[ $# -gt 0 ]]; do
     --site-domain)
       [[ ${2-} =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ && ${2-} == *.* ]] || die "--site-domain: доменное имя в нижнем регистре"
       ARG_SITE_DOMAINS+="${ARG_SITE_DOMAINS:+ }$2"; shift 2 ;;
+    --store-domain)
+      [[ ${2-} =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ && ${2-} == *.* ]] || die "--store-domain: доменное имя в нижнем регистре"
+      ARG_STORE_DOMAIN=$2; shift 2 ;;
     --offline-dir) ARG_OFFLINE=${2-}; shift 2 ;;
     --no-acme) NO_ACME=yes; shift ;;
     --uninstall) MODE=uninstall; shift ;;
@@ -169,7 +173,7 @@ uninstall() {
     cat "$tmp" >/etc/nginx/nginx.conf; rm -f "$tmp"
   fi
   rm -f "$NGINX_STREAM" "$NGINX_SITE"
-  rm -rf -- "$WWW" "$SITE_DIR" "$ACME_ROOT" /etc/nginx/vpnkit-site-headers.conf
+  rm -rf -- "$WWW" "$SITE_DIR" "$STORE_DIR" "$ACME_ROOT" /etc/nginx/vpnkit-site-headers.conf
   if [[ $NGINX_DEFAULT_OFF == yes && -e /etc/nginx/sites-available/default && ! -e $NGINX_DEFAULT ]]; then
     ln -s /etc/nginx/sites-available/default "$NGINX_DEFAULT"
   fi
@@ -309,6 +313,8 @@ FIREWALL=${FIREWALL:-no}
 # Домены сайта: явные флаги заменяют сохранённый список, иначе он остаётся.
 if [[ -n $ARG_SITE_DOMAINS ]]; then SITE_DOMAINS=$ARG_SITE_DOMAINS; fi
 SITE_DOMAINS=${SITE_DOMAINS-}
+if [[ -n $ARG_STORE_DOMAIN ]]; then STORE_DOMAIN=$ARG_STORE_DOMAIN; fi
+STORE_DOMAIN=${STORE_DOMAIN-}
 NGINX_DEFAULT_OFF=${NGINX_DEFAULT_OFF:-no}
 if [[ -n $ARG_IP ]]; then
   PUBLIC_IP=$ARG_IP
@@ -583,6 +589,13 @@ install -d -m 755 "$ACME_ROOT" "$SITE_DIR" "$SITE_DIR/releases" "$SITE_DIR/relea
 install -m 644 "$SRC"/share/www/* "$SITE_DIR/releases/default/"
 if [[ -d $WWW && ! -L $WWW ]]; then rm -rf -- "$WWW"; fi   # старая раскладка: каталог с заглушкой
 if [[ ! -L $WWW ]]; then ln -sfn "$SITE_DIR/releases/default" "$WWW.new" && mv -T "$WWW.new" "$WWW"; fi
+# Магазин: релиз default – страница «скоро», APK выкладывает vpnctl site --store deploy.
+if [[ -n $STORE_DOMAIN ]]; then
+  install -d -m 755 "$STORE_DIR" "$STORE_DIR/releases" "$STORE_DIR/releases/default"
+  store_page "$STORE_DIR/releases/default"
+  chmod 644 "$STORE_DIR/releases/default/index.html"
+  if [[ ! -L $STORE_DIR/current ]]; then ln -sfn "$STORE_DIR/releases/default" "$STORE_DIR/current.new" && mv -T "$STORE_DIR/current.new" "$STORE_DIR/current"; fi
+fi
 
 # Заголовки сайта: изоляция origin (нужна многопоточному Godot – SharedArrayBuffer) и
 # запрет угадывания типов. Отдельным файлом: add_header во вложенных location не наследуется.
@@ -602,18 +615,24 @@ if [[ -e /proc/net/if_inet6 ]]; then
   listen80_6="    listen [::]:80 default_server;"
   listen443_6="    listen [::]:443;"
 fi
-# Сертификат доменов сайта: пока Let's Encrypt не выдал настоящий – самоподписанный, чтобы
-# конфиг nginx был валиден.
-site_server=""
-if [[ -n $SITE_DOMAINS ]]; then
-  if [[ ! -s $SITE_TLS/fullchain.pem ]]; then
+# Сертификат доменов сайта и магазина – общий: пока Let's Encrypt не выдал настоящий –
+# самоподписанный, чтобы конфиг nginx был валиден. Самоподписанный перевыпускается, если
+# появился новый домен; настоящий перевыпустит vpnctl cert renew (--force-cert-domains).
+site_server="" store_server=""
+CERT_DOMAINS=$(cert_domains | paste -sd " " -)
+if [[ -n $CERT_DOMAINS ]]; then
+  sans=$(openssl x509 -in "$SITE_TLS/fullchain.pem" -noout -ext subjectAltName 2>/dev/null || true)
+  covers=yes; for d in $CERT_DOMAINS; do grep -q "DNS:$d\b" <<<"$sans" || covers=no; done
+  if [[ ! -s $SITE_TLS/fullchain.pem || ( $ACME != yes && $covers == no ) ]]; then
     install -d -m 700 "$SITE_TLS"
-    san=""; for d in $SITE_DOMAINS; do san+="${san:+,}DNS:$d"; done
+    san=""; for d in $CERT_DOMAINS; do san+="${san:+,}DNS:$d"; done
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
-      -subj "/CN=${SITE_DOMAINS%% *}" -addext "subjectAltName=$san" \
+      -subj "/CN=${CERT_DOMAINS%% *}" -addext "subjectAltName=$san" \
       -keyout "$SITE_TLS/privkey.pem" -out "$SITE_TLS/fullchain.pem" 2>/dev/null
     chmod 600 "$SITE_TLS/privkey.pem"
   fi
+fi
+if [[ -n $SITE_DOMAINS ]]; then
   # Сайт на доменах – тот же, но со своим сертификатом и без подписки (она – только по IP).
   site_server="
 server {
@@ -637,6 +656,35 @@ server {
     location ~* \\.(html|js|json|webmanifest)\$ {
         include /etc/nginx/vpnkit-site-headers.conf;
         add_header Cache-Control \"no-cache\" always;
+        try_files \$uri =404;
+    }
+}"
+fi
+if [[ -n $STORE_DOMAIN ]]; then
+  # Магазин: страница и APK. APK – со своим типом и как вложение; кэш – только у APK
+  # (имя файла меняется с версией), страница – всегда свежая.
+  store_server="
+server {
+    listen 127.0.0.1:$SITE_PORT ssl proxy_protocol;
+    http2 on;
+    server_name $STORE_DOMAIN;
+    server_tokens off;
+    ssl_certificate $SITE_TLS/fullchain.pem;
+    ssl_certificate_key $SITE_TLS/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    set_real_ip_from 127.0.0.1;
+    real_ip_header proxy_protocol;
+    root $STORE_DIR/current;
+    location / {
+        add_header X-Content-Type-Options \"nosniff\" always;
+        add_header Cache-Control \"no-cache\" always;
+        try_files \$uri \$uri/ =404;
+    }
+    location ~* \\.apk\$ {
+        types { }
+        default_type application/vnd.android.package-archive;
+        add_header X-Content-Type-Options \"nosniff\" always;
+        add_header Content-Disposition \"attachment\" always;
         try_files \$uri =404;
     }
 }"
@@ -692,6 +740,7 @@ server {
     }
 }
 $site_server
+$store_server
 NGX
 
 cat >"$NGINX_STREAM" <<NGX
