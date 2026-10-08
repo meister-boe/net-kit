@@ -110,6 +110,14 @@ VPNKIT_HOST=root@203.0.113.10 VPNKIT_SSH="-i ~/.ssh/key -o IdentitiesOnly=yes" \
 типом `application/vnd.android.package-archive` как вложение. До первой выкладки на домене
 страница «скоро». На сервере: `vpnctl site --store`, `… rollback`, `… default`.
 
+Сборки игры одной командой – `web/` на сайт, `android/*.apk` в магазин; часть, у которой
+SHA-256 файлов совпадают с текущим релизом на сервере, пропускается:
+
+```bash
+VPNKIT_HOST=root@203.0.113.10 VPNKIT_SSH="-i ~/.ssh/key -o IdentitiesOnly=yes" \
+  tools/game-push.sh ~/games/brick-racing
+```
+
 ## Forgejo (свой git)
 
 `--git-domain git.example.org` ставит Forgejo версии из `versions.env` (бинарник по
