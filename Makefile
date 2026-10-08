@@ -18,4 +18,4 @@ test-systemd:
 # shellcheck локально или, если его нет, из официального Docker-образа.
 SHELLCHECK := $(shell command -v shellcheck || echo docker run --rm -v $(CURDIR):/mnt:ro -w /mnt koalaman/shellcheck:stable)
 lint:
-	$(SHELLCHECK) -x install.sh bin/vpnctl lib/common.sh tests/docker/e2e.sh tests/systemd/run.sh tests/systemd/checks.sh tests/uninstall.sh tests/fetch-deps.sh
+	$(SHELLCHECK) -x install.sh bin/vpnctl lib/common.sh tests/docker/e2e.sh tests/systemd/run.sh tests/systemd/checks.sh tests/uninstall.sh tests/fetch-deps.sh tools/site-push.sh

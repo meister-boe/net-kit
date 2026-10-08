@@ -67,6 +67,28 @@ MTProto обслуживает отдельный процесс `mtg` из то
 подписку, и пригодятся отдельные ссылки `vpnctl user link имя --all`.
 Панель слушает только `127.0.0.1`, вход через SSH-туннель — команду печатает установщик.
 
+## Firewall
+
+`./install.sh --firewall` (или `vpnctl firewall apply`) – своя таблица nftables `inet vpnkit_fw`:
+входящие только на порты SSH (из `sshd -T`), 80/tcp, 443/tcp+udp и порты модулей.
+`vpnctl firewall open 8443/tcp` / `close …` – добавить или убрать порт. Чужой
+`/etc/nftables.conf` с правилами vpnkit не перезаписывает, исходный файл – в `.orig`.
+
+## Сайт-приманка (например, веб-игра)
+
+Вместо заглушки «Coming soon» на IP отдаётся любой статический сайт – например, веб-сборка
+игры Godot. Выкладка с вашей машины (rsync по SSH, новая версия включается атомарно):
+
+```bash
+VPNKIT_HOST=root@203.0.113.10 VPNKIT_SSH="-i ~/.ssh/key -o IdentitiesOnly=yes" \
+  tools/site-push.sh ./web
+```
+
+На сервере: `vpnctl site` – текущая версия, `vpnctl site rollback` – откат,
+`vpnctl site default` – вернуть заглушку; хранятся три последние версии. Для Godot nginx
+отдаёт заголовки COOP/COEP (многопоточность), сжимает `.wasm`, не кэширует `index.html`
+и service worker; порт 80 переводит на HTTPS (путь проверки Let's Encrypt открыт).
+
 ## Удаление
 
 ```bash

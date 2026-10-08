@@ -47,6 +47,7 @@ NGINX_STREAM=/etc/nginx/vpnkit-stream.conf
 CACHE=/var/cache/vpnkit
 OPT_LEGO=/opt/lego
 WWW=/var/www/vpnkit
+SITE_DIR=/var/www/vpnkit-site
 ACME_ROOT=/var/www/vpnkit-acme
 NGINX_SITE=/etc/nginx/conf.d/vpnkit.conf
 NGINX_DEFAULT=/etc/nginx/sites-enabled/default
@@ -164,7 +165,7 @@ uninstall() {
     cat "$tmp" >/etc/nginx/nginx.conf; rm -f "$tmp"
   fi
   rm -f "$NGINX_STREAM" "$NGINX_SITE"
-  rm -rf -- "$WWW" "$ACME_ROOT"
+  rm -rf -- "$WWW" "$SITE_DIR" "$ACME_ROOT" /etc/nginx/vpnkit-site-headers.conf
   if [[ $NGINX_DEFAULT_OFF == yes && -e /etc/nginx/sites-available/default && ! -e $NGINX_DEFAULT ]]; then
     ln -s /etc/nginx/sites-available/default "$NGINX_DEFAULT"
   fi
@@ -202,7 +203,7 @@ if [[ $MODE == uninstall ]]; then uninstall; exit 0; fi
 
 # ---------- пакеты и пользователь ----------
 
-PKGS=(ca-certificates curl jq openssl iproute2 nginx libnginx-mod-stream qrencode age sqlite3 nftables)
+PKGS=(ca-certificates curl jq openssl iproute2 nginx libnginx-mod-stream qrencode age sqlite3 nftables rsync)
 # Пакеты уже стоят (повторная установка) – apt не трогаем: быстрее и без зеркал.
 if dpkg-query -W -f='${Status}\n' "${PKGS[@]}" 2>/dev/null | grep -vqx 'install ok installed' ||
    (( $(dpkg-query -W -f='${Status}\n' "${PKGS[@]}" 2>/dev/null | wc -l) < ${#PKGS[@]} )); then
@@ -559,9 +560,21 @@ done
 
 # ---------- TLS, сайт-приманка, nginx ----------
 
-# Приманка: обычная статическая страница вместо «Welcome to nginx».
-install -d -m 755 "$WWW" "$ACME_ROOT"
-install -m 644 "$SRC"/share/www/* "$WWW/"
+# Сайт-приманка: релизы в $SITE_DIR/releases, $WWW – ссылка на текущий. Свой сайт (игра)
+# выкладывается vpnctl site deploy / tools/site-push.sh; повторная установка его не трогает.
+install -d -m 755 "$ACME_ROOT" "$SITE_DIR" "$SITE_DIR/releases" "$SITE_DIR/releases/default"
+install -m 644 "$SRC"/share/www/* "$SITE_DIR/releases/default/"
+if [[ -d $WWW && ! -L $WWW ]]; then rm -rf -- "$WWW"; fi   # старая раскладка: каталог с заглушкой
+if [[ ! -L $WWW ]]; then ln -sfn "$SITE_DIR/releases/default" "$WWW.new" && mv -T "$WWW.new" "$WWW"; fi
+
+# Заголовки сайта: изоляция origin (нужна многопоточному Godot – SharedArrayBuffer) и
+# запрет угадывания типов. Отдельным файлом: add_header во вложенных location не наследуется.
+cat >/etc/nginx/vpnkit-site-headers.conf <<'HDR'
+add_header Cross-Origin-Opener-Policy "same-origin" always;
+add_header Cross-Origin-Embedder-Policy "require-corp" always;
+add_header Cross-Origin-Resource-Policy "same-origin" always;
+add_header X-Content-Type-Options "nosniff" always;
+HDR
 
 # Стандартный сайт Debian занимает 80 как default_server – отключаем, при удалении вернём.
 if [[ -L $NGINX_DEFAULT ]]; then rm -f "$NGINX_DEFAULT"; NGINX_DEFAULT_OFF=yes; fi
@@ -581,13 +594,13 @@ server {
 $listen80_6
     server_name _;
     server_tokens off;
-    root $WWW;
     location ^~ /.well-known/acme-challenge/ {
         root $ACME_ROOT;
         default_type text/plain;
         try_files \$uri =404;
     }
-    location / { try_files \$uri \$uri/ =404; }
+    # Сайт – только по HTTPS: многопоточному Godot нужен защищённый контекст.
+    location / { return 301 https://\$host\$request_uri; }
 }
 
 server {
@@ -601,13 +614,25 @@ server {
     set_real_ip_from 127.0.0.1;
     real_ip_header proxy_protocol;
     root $WWW;
+    gzip on;
+    gzip_min_length 1024;
+    gzip_types application/wasm application/javascript text/css application/json image/svg+xml application/octet-stream;
     location /$SUB_PATH/ {
         proxy_pass http://127.0.0.1:$SUB_PORT;
         proxy_set_header Host \$host;
         proxy_set_header X-Forwarded-For \$proxy_protocol_addr;
         proxy_set_header X-Forwarded-Proto https;
     }
-    location / { try_files \$uri \$uri/ =404; }
+    location / {
+        include /etc/nginx/vpnkit-site-headers.conf;
+        try_files \$uri \$uri/ =404;
+    }
+    # Страница, скрипты и service worker – без кэша: обновление игры доходит сразу.
+    location ~* \.(html|js|json|webmanifest)\$ {
+        include /etc/nginx/vpnkit-site-headers.conf;
+        add_header Cache-Control "no-cache" always;
+        try_files \$uri =404;
+    }
 }
 NGX
 

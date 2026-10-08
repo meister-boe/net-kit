@@ -11,6 +11,7 @@
 #   vpnctl cert [renew [--now] | sync]
 #   vpnctl rotate [-y]
 #   vpnctl firewall [apply | open ПОРТ/tcp|udp | close ПОРТ/tcp|udp]
+#   vpnctl site [deploy КАТАЛОГ | rollback | default]   – сайт-приманка (например, веб-игра)
 #   vpnctl backup [--recipient age1...]
 #   vpnctl version
 #
@@ -327,6 +328,50 @@ cmd_rotate() {
   say "Ключи REALITY обновлены. Пользователям – обновить подписку (ссылка прежняя)."
 }
 
+# ---------- сайт ----------
+
+# Релизы сайта в $SITE_DIR/releases/<время>, /var/www/vpnkit – ссылка на текущий; смена –
+# атомарной подменой ссылки. Хранятся default и три последних своих релиза.
+SITE_DIR=/var/www/vpnkit-site; SITE_LINK=/var/www/vpnkit; SITE_KEEP=3
+
+site_current() { basename "$(readlink -f "$SITE_LINK")"; }
+site_activate() { # релиз
+  [[ -d $SITE_DIR/releases/$1 ]] || die "Нет релиза $1"
+  ln -sfn "$SITE_DIR/releases/$1" "$SITE_LINK.new" && mv -T "$SITE_LINK.new" "$SITE_LINK"
+  say "Сайт: релиз $1"
+}
+site_releases() { # свои релизы, новые первыми
+  find "$SITE_DIR/releases" -mindepth 1 -maxdepth 1 -type d ! -name default -printf '%f\n' | sort -r
+}
+
+cmd_site() {
+  local rel cur
+  case ${1-} in
+    "")
+      cur=$(site_current); echo "Текущий релиз: $cur"
+      echo "Свои релизы: $(site_releases | tr '\n' ' ')" ;;
+    deploy)
+      local src=${2-}; [[ -d $src && -f $src/index.html ]] || die "vpnctl site deploy КАТАЛОГ – в каталоге нужен index.html"
+      rel=$(date +%Y%m%d-%H%M%S)
+      [[ ! -e $SITE_DIR/releases/$rel ]] || rel="$rel-$$"
+      cp -r --no-preserve=mode,ownership "$src" "$SITE_DIR/releases/$rel"
+      chown -R root:root "$SITE_DIR/releases/$rel"
+      find "$SITE_DIR/releases/$rel" -type d -exec chmod 755 {} + -o -type f -exec chmod 644 {} +
+      site_activate "$rel"
+      cur=$(site_current)
+      site_releases | tail -n +$((SITE_KEEP + 1)) | while read -r old; do
+        [[ $old == "$cur" ]] || rm -rf -- "${SITE_DIR:?}/releases/$old"
+      done ;;
+    rollback)
+      cur=$(site_current)
+      rel=$(site_releases | awk -v c="$cur" 'f {print; exit} $0 == c {f = 1}')
+      [[ -n $rel ]] || die "Нет релиза старше $cur – откатываться некуда (vpnctl site default – заглушка)"
+      site_activate "$rel" ;;
+    default) site_activate default ;;
+    *) die "vpnctl site [deploy КАТАЛОГ | rollback | default]" ;;
+  esac
+}
+
 # ---------- firewall ----------
 
 # Своя таблица nftables inet vpnkit_fw: входящие – только SSH (порты из sshd -T), 80/tcp,
@@ -505,9 +550,11 @@ cmd_check() {
   fi
 
   body=$(mktemp)
-  code=$(curl -s -m 5 -o "$body" -w '%{http_code}' http://127.0.0.1/ || true)
-  if [[ $code == 200 ]] && ! grep -qi 'nginx' "$body"; then ok "порт 80 отдаёт сайт-приманку"
-  else bad "порт 80: HTTP $code или стандартная страница nginx"; fi
+  # Порт 80: сайт – редиректом на HTTPS, а путь ACME – напрямую (иначе не продлить сертификат).
+  code=$(curl -s -m 5 -o /dev/null -w '%{http_code} %{redirect_url}' http://127.0.0.1/ || true)
+  if [[ $code == "301 https://"* ]]; then ok "порт 80 переводит на HTTPS"; else bad "порт 80: ожидался 301 на https, получено: $code"; fi
+  code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1/.well-known/acme-challenge/vpnkit-check || true)
+  if [[ $code == 404 ]]; then ok "путь проверки Let's Encrypt на порту 80 открыт"; else bad "путь ACME на 80: HTTP $code (ожидался 404 без редиректа)"; fi
   code=$(curl -sk -m 5 -o "$body" -w '%{http_code}' https://127.0.0.1/ || true)
   if [[ $code == 200 ]]; then ok "443 по IP отдаёт сайт-приманку"; else bad "443 по IP: HTTP $code"; fi
   sid=$(clients | jq -r '[.[] | .subId // empty | select(. != "")][0] // empty')
@@ -604,6 +651,7 @@ case $key in
   "cert "*) shift; cmd_cert "$@" ;;
   "rotate "*) shift; cmd_rotate "$@" ;;
   "firewall "*) shift; cmd_firewall "$@" ;;
+  "site "*) shift; cmd_site "$@" ;;
   "backup "*) shift; cmd_backup "$@" ;;
   "version "*) cmd_version ;;
   *) usage ;;

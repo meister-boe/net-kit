@@ -29,7 +29,9 @@ expect "подписка 3X-UI слушает только loopback" bash -c '! 
 expect "lego в /opt" test -x /opt/lego/current/lego
 expect "Xray не предупреждает о рискованной цели REALITY" bash -c \
   '! { cat /var/log/x-ui/*.log 2>/dev/null; journalctl -u x-ui -q --no-pager 2>/dev/null; } | grep -q "as the target will increase"'
-expect "порт 80 – приманка, не страница nginx" bash -c 'b=$(curl -s http://127.0.0.1/); [[ $b == *"Coming soon"* && $b != *nginx* ]]'
+expect "порт 80 переводит на HTTPS" bash -c '[[ $(curl -s -o /dev/null -w "%{http_code} %{redirect_url}" http://127.0.0.1/x) == "301 https://127.0.0.1/x" ]]'
+expect "путь ACME на 80 – напрямую, без редиректа" bash -c '[[ $(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1/.well-known/acme-challenge/nope) == 404 ]]'
+
 expect "443 по IP – приманка" bash -c 'curl -sk https://127.0.0.1/ | grep -q "Coming soon"'
 expect "сертификат самоподписанный на IP (частный адрес)" bash -c 'vpnctl cert | grep -q "issuer=CN *= *127.0.0.1"'
 expect "cert renew без ACME ничего не ломает" vpnctl cert renew
@@ -77,6 +79,28 @@ expect "2 устройства" test "$(field alice limitIp)" = 2
 expect "список показывает alice" bash -c 'vpnctl user list | grep -q "^alice"'
 expect "повтор add отклоняется" bash -c '! vpnctl user add alice 2>/dev/null'
 expect "плохое имя отклоняется" bash -c '! vpnctl user add "a;b" 2>/dev/null'
+
+step "Сайт-игра: выкладка, заголовки, откат"
+mkdir -p /tmp/site1 /tmp/site2
+printf '<html><title>BRICK-1</title></html>' >/tmp/site1/index.html
+head -c 200000 /dev/zero >/tmp/site1/index.wasm
+printf 'self.addEventListener("fetch",()=>{});' >/tmp/site1/index.service.worker.js
+printf '<html><title>BRICK-2</title></html>' >/tmp/site2/index.html
+vpnctl site deploy /tmp/site1 >/dev/null
+expect "игра отдаётся по HTTPS" bash -c 'curl -sk https://127.0.0.1/ | grep -q BRICK-1'
+expect "заголовки COOP/COEP для многопоточного Godot" bash -c 'h=$(curl -sk -D - -o /dev/null https://127.0.0.1/); grep -qi "^cross-origin-opener-policy: same-origin" <<<"$h" && grep -qi "^cross-origin-embedder-policy: require-corp" <<<"$h"'
+expect ".wasm: тип application/wasm и сжатие" bash -c 'h=$(curl -sk -H "Accept-Encoding: gzip" -D - -o /dev/null https://127.0.0.1/index.wasm); grep -qi "^content-type: application/wasm" <<<"$h" && grep -qi "^content-encoding: gzip" <<<"$h"'
+expect "index.html и service worker без кэша" bash -c 'curl -sk -D - -o /dev/null https://127.0.0.1/index.service.worker.js | grep -qi "^cache-control: no-cache"'
+expect "подписка работает рядом с игрой" bash -c 'curl -sk "$0" | base64 -d 2>/dev/null | grep -q "^vless://"' "$sub"
+sleep 1; vpnctl site deploy /tmp/site2 >/dev/null
+expect "новая версия игры" bash -c 'curl -sk https://127.0.0.1/ | grep -q BRICK-2'
+vpnctl site rollback >/dev/null
+expect "откат на прежнюю" bash -c 'curl -sk https://127.0.0.1/ | grep -q BRICK-1'
+for _ in 1 2 3; do sleep 1; vpnctl site deploy /tmp/site2 >/dev/null; done
+expect "хранится не больше трёх своих релизов" bash -c '[[ $(find /var/www/vpnkit-site/releases -mindepth 1 -maxdepth 1 -type d ! -name default | wc -l) -le 3 ]]'
+expect "без index.html выкладка отклоняется" bash -c '! vpnctl site deploy /tmp 2>/dev/null'
+vpnctl site default >/dev/null
+expect "заглушка возвращается" bash -c 'curl -sk https://127.0.0.1/ | grep -q "Coming soon"'
 
 # через PORT – запрос через SOCKS на 127.0.0.1:PORT, печатает HTTP-код.
 via() { curl -s -m 20 -o /dev/null -w '%{http_code}' -x "socks5h://127.0.0.1:$1" https://www.google.com/generate_204 || true; }
