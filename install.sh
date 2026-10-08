@@ -4,6 +4,7 @@
 #
 #   sudo ./install.sh [--ip ПУБЛИЧНЫЙ_IP] [--sni addons.mozilla.org] [--xhttp-sni www.samsung.com]
 #                     [--mtproto-sni www.cloudflare.com] [--vless-enc] [--firewall]
+#                     [--site-domain example.org --site-domain www.example.org]
 #                     [--no-acme] [--offline-dir КАТАЛОГ]
 #
 # Подключения: VLESS+REALITY (TCP) и VLESS+XHTTP+REALITY за nginx на 443 по разным SNI,
@@ -55,7 +56,7 @@ XUI_ENVS=("XUI_DB_FOLDER=$XUI_HOME" "XUI_BIN_FOLDER=$XUI_HOME/bin" "XUI_LOG_FOLD
 
 # ---------- параметры ----------
 
-ARG_VLESS_ENC=no ARG_FIREWALL=no ARG_IP="" ARG_SNI="" ARG_XHTTP_SNI="" ARG_MTP_SNI="www.cloudflare.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
+ARG_VLESS_ENC=no ARG_FIREWALL=no ARG_SITE_DOMAINS="" ARG_IP="" ARG_SNI="" ARG_XHTTP_SNI="" ARG_MTP_SNI="www.cloudflare.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
 while [[ $# -gt 0 ]]; do
   case $1 in
     --ip) ARG_IP=${2-}; shift 2 ;;
@@ -64,6 +65,9 @@ while [[ $# -gt 0 ]]; do
     --mtproto-sni) ARG_MTP_SNI=${2-}; shift 2 ;;
     --vless-enc) ARG_VLESS_ENC=yes; shift ;;
     --firewall) ARG_FIREWALL=yes; shift ;;
+    --site-domain)
+      [[ ${2-} =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ && ${2-} == *.* ]] || die "--site-domain: доменное имя в нижнем регистре"
+      ARG_SITE_DOMAINS+="${ARG_SITE_DOMAINS:+ }$2"; shift 2 ;;
     --offline-dir) ARG_OFFLINE=${2-}; shift 2 ;;
     --no-acme) NO_ACME=yes; shift ;;
     --uninstall) MODE=uninstall; shift ;;
@@ -302,6 +306,9 @@ VLESS_ENC=${VLESS_ENC:-no}
 # Firewall: по флагу, либо если таблица vpnkit_fw уже стоит (её принимаем под управление).
 if [[ $ARG_FIREWALL == yes ]] || grep -qs 'table inet vpnkit_fw' /etc/nftables.conf; then FIREWALL=yes; fi
 FIREWALL=${FIREWALL:-no}
+# Домены сайта: явные флаги заменяют сохранённый список, иначе он остаётся.
+if [[ -n $ARG_SITE_DOMAINS ]]; then SITE_DOMAINS=$ARG_SITE_DOMAINS; fi
+SITE_DOMAINS=${SITE_DOMAINS-}
 NGINX_DEFAULT_OFF=${NGINX_DEFAULT_OFF:-no}
 if [[ -n $ARG_IP ]]; then
   PUBLIC_IP=$ARG_IP
@@ -548,6 +555,16 @@ else
   say "Создано подключение MTProto #$MTP_ID (FakeTLS: $MTP_SNI)"
 fi
 
+# Порядок в подписке: приложения по умолчанию берут первое подключение. XHTTP первым –
+# на мобильных сетях долгое TCP-соединение REALITY замирает после ~16 КБ, а XHTTP (много
+# коротких запросов) и Hysteria2 (UDP) проходят. REALITY TCP – для проводных сетей.
+n=1
+for id in "$XHTTP_ID" "$HY2_ID" "$INBOUND_ID" "$MTP_ID"; do
+  cur=$(api GET "inbounds/get/$id" | jq -r '.subSortIndex // 0')
+  if [[ $cur != "$n" ]]; then api POST "inbounds/$id/subSortIndex" "{\"subSortIndex\": $n}" >/dev/null; fi
+  n=$((n + 1))
+done
+
 # Клиенты, заведённые до появления новых подключений, получают и их.
 new_ids=$(jq -nc --argjson x "$XHTTP_ID" --argjson h "$HY2_ID" --argjson m "$MTP_ID" '[$x, $h, $m]')
 for e in $(api GET clients/list | jq -r --argjson n "$new_ids" '(if type == "array" then . else .clients end)[]
@@ -585,6 +602,46 @@ if [[ -e /proc/net/if_inet6 ]]; then
   listen80_6="    listen [::]:80 default_server;"
   listen443_6="    listen [::]:443;"
 fi
+# Сертификат доменов сайта: пока Let's Encrypt не выдал настоящий – самоподписанный, чтобы
+# конфиг nginx был валиден.
+site_server=""
+if [[ -n $SITE_DOMAINS ]]; then
+  if [[ ! -s $SITE_TLS/fullchain.pem ]]; then
+    install -d -m 700 "$SITE_TLS"
+    san=""; for d in $SITE_DOMAINS; do san+="${san:+,}DNS:$d"; done
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+      -subj "/CN=${SITE_DOMAINS%% *}" -addext "subjectAltName=$san" \
+      -keyout "$SITE_TLS/privkey.pem" -out "$SITE_TLS/fullchain.pem" 2>/dev/null
+    chmod 600 "$SITE_TLS/privkey.pem"
+  fi
+  # Сайт на доменах – тот же, но со своим сертификатом и без подписки (она – только по IP).
+  site_server="
+server {
+    listen 127.0.0.1:$SITE_PORT ssl proxy_protocol;
+    http2 on;
+    server_name $SITE_DOMAINS;
+    server_tokens off;
+    ssl_certificate $SITE_TLS/fullchain.pem;
+    ssl_certificate_key $SITE_TLS/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    set_real_ip_from 127.0.0.1;
+    real_ip_header proxy_protocol;
+    root $WWW;
+    gzip on;
+    gzip_min_length 1024;
+    gzip_types application/wasm application/javascript text/css application/json image/svg+xml application/octet-stream;
+    location / {
+        include /etc/nginx/vpnkit-site-headers.conf;
+        try_files \$uri \$uri/ =404;
+    }
+    location ~* \\.(html|js|json|webmanifest)\$ {
+        include /etc/nginx/vpnkit-site-headers.conf;
+        add_header Cache-Control \"no-cache\" always;
+        try_files \$uri =404;
+    }
+}"
+fi
+
 cat >"$NGINX_SITE" <<NGX
 # vpnkit: сайт-приманка и подписка. Сюда приходят порт 80 напрямую и порт 443
 # через stream, если SNI не от REALITY (запрос по IP, сканеры, браузер).
@@ -634,6 +691,7 @@ server {
         try_files \$uri =404;
     }
 }
+$site_server
 NGX
 
 cat >"$NGINX_STREAM" <<NGX

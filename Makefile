@@ -8,7 +8,8 @@ test:
 	# Docker Hub иногда рвёт соединение при проверке базового образа – до трёх попыток.
 	for i in 1 2 3; do docker build -q -t $(IMAGE) -f tests/docker/Dockerfile . && break; \
 	  [ $$i = 3 ] && exit 1; sleep 10; done
-	docker run --rm -v $(CURDIR)/tests/.cache:/cache:ro \
+	docker run --rm --add-host game.test:127.0.0.1 --add-host www.game.test:127.0.0.1 \
+	  -v $(CURDIR)/tests/.cache:/cache:ro \
 	  -e VPNKIT_OFFLINE=/cache $(IMAGE)
 
 # То же в контейнере с systemd: юнит x-ui, ограничения, падение, перезагрузка.

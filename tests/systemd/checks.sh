@@ -11,6 +11,9 @@ prop() { systemctl show x-ui -p "$1" --value; }
 # eventually СЕКУНД команда... – ждёт, пока команда не пройдёт: панель поднимает Xray не сразу.
 eventually() { local t=$1; shift; for _ in $(seq "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 
+# check_ok – vpnctl check проходит в течение 30 с; иначе печатает, что именно не так.
+check_ok() { eventually 30 vpnctl check || { vpnctl check | grep -E "✗|Проблем"; return 1; }; }
+
 phase=${1:-main}
 
 if [[ $phase == main ]]; then
@@ -50,7 +53,7 @@ if [[ $phase == main ]]; then
 
   printf '\n\033[1m--- systemd: перезапуск службы\033[0m\n'
   systemctl restart x-ui
-  expect "check после restart x-ui" eventually 30 vpnctl check
+  expect "check после restart x-ui" check_ok
   vpnctl user add carol --gb 1 >/dev/null
   expect "пользователь добавляется после restart" bash -c 'vpnctl user list | grep -q "^carol"'
 
@@ -58,14 +61,14 @@ if [[ $phase == main ]]; then
   kill -9 "$(prop MainPID)"
   sleep 2
   expect "Restart=on-failure поднял панель" eventually 30 systemctl is-active -q x-ui
-  expect "check после падения" eventually 30 vpnctl check
+  expect "check после падения" check_ok
 else
   printf '\n\033[1m--- systemd: после перезагрузки контейнера\033[0m\n'
   systemctl is-system-running --wait >/dev/null 2>&1 || true
   expect "x-ui поднялась сама" eventually 30 systemctl is-active -q x-ui
   expect "nginx поднялся сам" systemctl is-active -q nginx
   expect "carol на месте" bash -c 'vpnctl user list | grep -q "^carol"'
-  expect "check после перезагрузки" eventually 30 vpnctl check
+  expect "check после перезагрузки" check_ok
   expect "firewall поднялся после перезагрузки" bash -c "nft list table inet vpnkit_fw | grep -q 'policy drop'"
 fi
 

@@ -243,6 +243,45 @@ self_signed() {
   mv -f "$VPNKIT_TLS/fullchain.pem.new" "$VPNKIT_TLS/fullchain.pem"
 }
 
+# ---------- сертификат доменов сайта ----------
+
+# Домены сайта (SITE_DOMAINS) получают свой сертификат: Let's Encrypt (classic, 90 дней)
+# через lego, если ACME включён, иначе самоподписанный. Выпуск – только для доменов, которые
+# уже указывают на этот сервер: неудачные запросы Let's Encrypt ограничивает.
+domain_ip() { getent ahostsv4 "$1" 2>/dev/null | awk 'NR == 1 {print $1}'; }
+site_domains_ready() { # печатает домены, которые смотрят на PUBLIC_IP
+  local d; for d in ${SITE_DOMAINS-}; do [[ $(domain_ip "$d") == "$PUBLIC_IP" ]] && echo "$d"; done
+}
+site_self_signed() {
+  local d san=""; for d in ${SITE_DOMAINS-}; do san+="${san:+,}DNS:$d"; done
+  install -d -m 700 "$SITE_TLS"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+    -subj "/CN=${SITE_DOMAINS%% *}" -addext "subjectAltName=$san" \
+    -keyout "$SITE_TLS/privkey.pem" -out "$SITE_TLS/fullchain.pem" 2>/dev/null
+  chmod 600 "$SITE_TLS/privkey.pem"
+}
+site_cert_covers() { # покрывает ли текущий сертификат все домены
+  local d sans; sans=$(openssl x509 -in "$SITE_TLS/fullchain.pem" -noout -ext subjectAltName 2>/dev/null)
+  for d in ${SITE_DOMAINS-}; do grep -q "DNS:$d\b" <<<"$sans" || return 1; done
+}
+site_cert_renew() { # [--now]
+  [[ -n ${SITE_DOMAINS-} ]] || return 0
+  if [[ $ACME == yes ]]; then
+    local ready d args; mapfile -t ready < <(site_domains_ready)
+    for d in ${SITE_DOMAINS}; do
+      printf '%s\n' "${ready[@]}" | grep -qx "$d" || warn "$d ещё не указывает на $PUBLIC_IP – сертификат для него пока не запрашиваю"
+    done
+    ((${#ready[@]})) || { [[ -f $SITE_TLS/fullchain.pem ]] || site_self_signed; return 0; }
+    args=(run --accept-tos --path "$VPNKIT_LEGO" --http --http.webroot "$ACME_ROOT" --cert.name site
+      --deploy-hook "/usr/local/sbin/vpnctl cert deploy-site")
+    for d in "${ready[@]}"; do args+=(--domains "$d"); done
+    [[ ${1-} == --now ]] && args+=(--no-random-sleep)
+    "$LEGO" "${args[@]}" || warn "Let's Encrypt не выдал сертификат доменам сайта – пока прежний"
+  elif ! site_cert_covers || ! openssl x509 -in "$SITE_TLS/fullchain.pem" -noout -checkend $((7 * 86400)) >/dev/null 2>&1; then
+    site_self_signed && reload_nginx && note "самоподписанный сертификат доменов сайта перевыпущен"
+  fi
+}
+
 cmd_cert() {
   case ${1-} in
     "")
@@ -250,7 +289,11 @@ cmd_cert() {
       [[ -f $f ]] || die "Нет $f – запустите install.sh"
       openssl x509 -in "$f" -noout -subject -issuer -enddate -ext subjectAltName 2>/dev/null | clean
       if [[ $ACME == yes ]]; then note "продление: Let's Encrypt через lego, таймер vpnkit-cert"
-      else note "самоподписанный: --no-acme или частный IP"; fi ;;
+      else note "самоподписанный: --no-acme или частный IP"; fi
+      if [[ -n ${SITE_DOMAINS-} && -f $SITE_TLS/fullchain.pem ]]; then
+        echo; echo "Домены сайта: $SITE_DOMAINS"
+        openssl x509 -in "$SITE_TLS/fullchain.pem" -noout -issuer -enddate 2>/dev/null | clean
+      fi ;;
     renew)
       if [[ $ACME == yes ]]; then
         local args=(run --accept-tos --path "$VPNKIT_LEGO" --http --http.webroot "$ACME_ROOT"
@@ -261,7 +304,17 @@ cmd_cert() {
         "$LEGO" "${args[@]}"
       elif ! openssl x509 -in "$VPNKIT_TLS/fullchain.pem" -noout -checkend $((7 * 86400)) >/dev/null 2>&1; then
         self_signed && reload_nginx && cmd_cert sync && say "Самоподписанный сертификат перевыпущен"
-      fi ;;
+      fi
+      site_cert_renew "${2-}" ;;
+    deploy-site)
+      # Вызывается lego после выпуска или продления сертификата доменов сайта.
+      install -d -m 700 "$SITE_TLS"
+      install -m 644 "$VPNKIT_LEGO/certificates/site.crt" "$SITE_TLS/fullchain.pem.new"
+      install -m 600 "$VPNKIT_LEGO/certificates/site.key" "$SITE_TLS/privkey.pem.new"
+      mv -f "$SITE_TLS/privkey.pem.new" "$SITE_TLS/privkey.pem"
+      mv -f "$SITE_TLS/fullchain.pem.new" "$SITE_TLS/fullchain.pem"
+      reload_nginx
+      say "Сертификат доменов сайта установлен" ;;
     sync)
       # Копия сертификата для Xray (Hysteria2) и закрепление в ссылках: самоподписанный
       # клиент проверяет по SHA256, доверенный – обычной цепочкой (хэш меняется при
@@ -297,7 +350,7 @@ cmd_cert() {
       reload_nginx
       cmd_cert sync
       say "Сертификат Let's Encrypt установлен" ;;
-    *) die "vpnctl cert [renew [--now] | sync | deploy]" ;;
+    *) die "vpnctl cert [renew [--now] | sync | deploy | deploy-site]" ;;
   esac
 }
 
@@ -544,6 +597,16 @@ cmd_check() {
   elif cert_trusted; then ok "сертификат доверенный, до $(openssl x509 -in "$f" -noout -enddate | cut -d= -f2)"
   elif [[ $ACME == yes ]]; then bad "Let's Encrypt не выдал сертификат, стоит самоподписанный: vpnctl cert renew --now"
   else note "сертификат самоподписанный (--no-acme или частный IP)"; fi
+  local d sf=$SITE_TLS/fullchain.pem
+  for d in ${SITE_DOMAINS-}; do
+    if [[ $(domain_ip "$d") == "$PUBLIC_IP" ]]; then ok "$d указывает на $PUBLIC_IP"; else bad "$d указывает на $(domain_ip "$d" || true) вместо $PUBLIC_IP (DNS)"; fi
+  done
+  if [[ -n ${SITE_DOMAINS-} ]]; then
+    if [[ ! -f $sf ]]; then bad "нет сертификата доменов сайта: vpnctl cert renew --now"
+    elif ! openssl x509 -in "$sf" -noout -checkend 86400 >/dev/null 2>&1; then bad "сертификат доменов сайта истекает: vpnctl cert renew --now"
+    elif ! site_cert_covers; then bad "сертификат сайта покрывает не все домены: vpnctl cert renew --now"
+    else ok "сертификат доменов сайта до $(openssl x509 -in "$sf" -noout -enddate | cut -d= -f2)"; fi
+  fi
   if [[ -d /run/systemd/system ]]; then
     if systemctl is-active -q vpnkit-cert.timer; then ok "таймер продления сертификата работает"
     else bad "таймер vpnkit-cert.timer не запущен"; fi

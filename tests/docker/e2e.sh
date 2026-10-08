@@ -19,7 +19,9 @@ api_list() { # сырой список клиентов через vpnctl-биб
 field() { api_list | jq -r --arg e "$1" "map(select(.email == \$e))[0].$2"; }
 
 step "Установка"
-inst --ip 127.0.0.1
+# Домены сайта для теста: в контейнере их «DNS» – /etc/hosts.
+grep -q game.test /etc/hosts || echo "127.0.0.1 game.test www.game.test" >>/etc/hosts
+inst --ip 127.0.0.1 --site-domain game.test --site-domain www.game.test
 expect "vpnctl в PATH" command -v vpnctl
 expect "3X-UI в /opt" test -x /opt/3x-ui/current/x-ui
 expect "панель работает от xui" pgrep -u xui -f '^/opt/3x-ui/current/x-ui'
@@ -70,6 +72,7 @@ mtp_hex=$(printf '%s' www.cloudflare.com | od -An -tx1 | tr -d ' \n')
 expect "ссылка Telegram выдана" test -n "$tglink"
 expect "Telegram: 127.0.0.1:443 и FakeTLS-секрет на www.cloudflare.com" \
   bash -c '[[ $0 == *server=127.0.0.1* && $0 == *port=443* && $0 == *secret=ee*$1* ]]' "$tglink" "$mtp_hex"
+expect "в подписке первым идёт XHTTP, затем Hysteria2, затем REALITY" bash -c 'curl -sk "$0" | base64 -d 2>/dev/null | grep -E "^(vless|hysteria2)://" | sed -E "s/^hysteria2:.*/hy2/; s/^vless:.*type=xhttp.*/xhttp/; s/^vless:.*type=tcp.*/tcp/" | head -3 | paste -sd, | grep -qx "xhttp,hy2,tcp"' "$sub"
 expect "подписка содержит и tg://" bash -c 'curl -sk "$0" | base64 -d 2>/dev/null | grep -q "^tg://"' "$sub"
 expect "в REALITY ключ, SNI и flow vision" bash -c '[[ $0 == *security=reality* && $0 == *pbk=* && $0 == *sni=addons.mozilla.org* && $0 == *flow=xtls-rprx-vision* ]]' "$link"
 expect "XHTTP: свой SNI, без flow" bash -c '[[ $0 == *sni=www.samsung.com* && $0 != *flow=xtls* && $0 == *@127.0.0.1:443?* ]]' "$xlink"
@@ -79,6 +82,14 @@ expect "2 устройства" test "$(field alice limitIp)" = 2
 expect "список показывает alice" bash -c 'vpnctl user list | grep -q "^alice"'
 expect "повтор add отклоняется" bash -c '! vpnctl user add alice 2>/dev/null'
 expect "плохое имя отклоняется" bash -c '! vpnctl user add "a;b" 2>/dev/null'
+
+step "Домены сайта"
+expect "game.test: сайт по SNI домена" bash -c 'curl -sk --resolve game.test:443:127.0.0.1 https://game.test/ | grep -q "Coming soon"'
+expect "game.test: сертификат на домен" bash -c 'echo | openssl s_client -connect 127.0.0.1:443 -servername game.test 2>/dev/null | openssl x509 -noout -ext subjectAltName | grep -q "DNS:game.test"'
+expect "www.game.test в том же сертификате" bash -c 'echo | openssl s_client -connect 127.0.0.1:443 -servername www.game.test 2>/dev/null | openssl x509 -noout -ext subjectAltName | grep -q "DNS:www.game.test"'
+expect "по IP – по-прежнему сертификат на IP" bash -c 'echo | openssl s_client -connect 127.0.0.1:443 2>/dev/null | openssl x509 -noout -ext subjectAltName | grep -q "IP Address:127.0.0.1"'
+expect "подписка на домене не отдаётся (только по IP)" bash -c '[[ $(curl -sk -o /dev/null -w "%{http_code}" --resolve game.test:443:127.0.0.1 "https://game.test/${0#https://127.0.0.1/}") == 404 ]]' "$sub"
+expect "check видит домены сайта" bash -c 'vpnctl check | grep -q "game.test указывает на 127.0.0.1"'
 
 step "Сайт-игра: выкладка, заголовки, откат"
 mkdir -p /tmp/site1 /tmp/site2
