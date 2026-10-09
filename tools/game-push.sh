@@ -3,7 +3,8 @@
 # КАТАЛОГ/android/*.apk и КАТАЛОГ/windows/*.exe – в магазин (через site-push.sh). Часть, которая не изменилась
 # (SHA256 файлов совпадают с текущим релизом на сервере), пропускается – одинаковые
 # релизы не вытесняют прежние, к которым можно откатиться. Выкладывается чистая копия:
-# без служебных *.import Godot и без отладочных сборок (debug в имени).
+# без служебных *.import Godot, скрытых файлов и отладочных сборок (debug в имени); если на
+# платформу лежит несколько сборок (старое имя рядом с новым), берётся самая новая по времени.
 #
 #   tools/game-push.sh КАТАЛОГ-ИГРЫ [root@СЕРВЕР]
 #
@@ -18,11 +19,18 @@ read -ra SSH_OPTS <<<"${VPNKIT_SSH:-}"
 [[ -f $GAME/web/index.html ]] || compgen -G "$GAME/android/*.apk" >/dev/null || compgen -G "$GAME/windows/*.exe" >/dev/null ||
   { echo "В $GAME нет web/index.html, android/*.apk и windows/*.exe" >&2; exit 1; }
 STAGE=$(mktemp -d); trap 'rm -rf -- "$STAGE"' EXIT
-if [[ -f $GAME/web/index.html ]]; then rsync -a --exclude '*.import' "$GAME/web/" "$STAGE/web/"; fi
-for f in "$GAME"/android/*.apk "$GAME"/windows/*.exe; do
-  [[ -f $f ]] || continue
-  if [[ ${f##*/} == *[Dd]ebug* ]]; then echo "==> пропускаю отладочную сборку ${f##*/}"; continue; fi
-  install -D -m 644 "$f" "$STAGE/store/${f##*/}"
+if [[ -f $GAME/web/index.html ]]; then rsync -a --exclude '*.import' --exclude '.*' "$GAME/web/" "$STAGE/web/"; fi
+for pat in "$GAME/android/*.apk" "$GAME/windows/*.exe"; do
+  newest=""
+  for f in $pat; do
+    [[ -f $f ]] || continue
+    if [[ ${f##*/} == *[Dd]ebug* ]]; then echo "==> пропускаю отладочную сборку ${f##*/}"; continue; fi
+    if [[ -z $newest || $f -nt $newest ]]; then
+      [[ -z $newest ]] || echo "==> пропускаю более старую сборку ${newest##*/}"
+      newest=$f
+    else echo "==> пропускаю более старую сборку ${f##*/}"; fi
+  done
+  [[ -z $newest ]] || install -D -m 644 "$newest" "$STAGE/store/${newest##*/}"
 done
 
 # Список «sha256  путь» всех файлов каталога – локально и на сервере одной командой.

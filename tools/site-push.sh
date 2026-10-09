@@ -7,6 +7,7 @@
 #
 # --store – в магазин (STORE_DOMAIN): каталог с .apk и/или .exe, страницу скачивания сервер сделает
 # сам (имя, размер, SHA256), если в каталоге нет своего index.html.
+# Скрытые файлы и каталоги (.claude, .git, .env…) не выкладываются никогда.
 # --app ИМЯ – приложение галереи (APP_DOMAIN): https://APP_DOMAIN/ИМЯ/, нужен index.html.
 # Сервер по умолчанию – из VPNKIT_HOST; параметры ssh – из VPNKIT_SSH, например:
 #   VPNKIT_HOST=root@203.0.113.10 VPNKIT_SSH="-i ~/.ssh/key -o IdentitiesOnly=yes" tools/site-push.sh ./web
@@ -30,7 +31,7 @@ else
   [[ -f $SRC/index.html ]] || { echo "В $SRC нет index.html" >&2; exit 1; }
 fi
 echo "==> $(du -sh "$SRC" | cut -f1) из $SRC → $HOST"
-rsync -a --delete --chmod=D755,F644 -e "ssh ${SSH_OPTS[*]}" "$SRC/" "$HOST:$INCOMING/"
+rsync -a --delete --exclude='.*' --chmod=D755,F644 -e "ssh ${SSH_OPTS[*]}" "$SRC/" "$HOST:$INCOMING/"
 if [[ -n $APP ]]; then
   ssh "${SSH_OPTS[@]}" "$HOST" "vpnctl app deploy $APP $INCOMING && vpnctl app"
 else
