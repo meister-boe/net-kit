@@ -287,6 +287,7 @@ xray_pid() { pgrep -u xui -f '^/var/lib/x-ui/bin/xray-linux' | head -1; }
 # 45 с не меняется, чтобы мерить только установщик.
 pid_before=$(xray_pid); stable=0
 fg_before=$(pgrep -u forgejo -f '^/opt/forgejo/current/forgejo web' | head -1)
+ng_before=$(pgrep -o -x nginx)
 for _ in $(seq 120); do
   sleep 1; p=$(xray_pid)
   if [[ $p == "$pid_before" ]]; then stable=$((stable + 1)); [[ $stable -ge 45 ]] && break; else pid_before=$p; stable=0; fi
@@ -294,6 +295,7 @@ done
 inst --ip 127.0.0.1 >/tmp/reinstall.out
 expect "повторная установка не перезапускает Xray (PID $pid_before)" bash -c \
   '[[ $(pgrep -u xui -f "^/var/lib/x-ui/bin/xray-linux" | head -1) == "$0" ]] || { grep -E "^(==>|!)" /tmp/reinstall.out; journalctl -u x-ui --no-pager -n 300 2>/dev/null | grep -iE "restart|stop|start" | tail -15; false; }' "$pid_before"
+expect "повторная установка не перезапускает nginx (VPN через 443 не рвётся)" bash -c '[[ $(pgrep -o -x nginx) == "$0" ]]' "$ng_before"
 expect "повторная установка не перезапускает Forgejo" bash -c '[[ $(pgrep -u forgejo -f "^/opt/forgejo/current/forgejo web" | head -1) == "$0" ]]' "$fg_before"
 expect "повторная установка не переписывает подключения" bash -c '! grep -q "защита REALITY" /tmp/reinstall.out'
 expect "подключение не задвоилось" test "$(grep '^INBOUND_ID=' /etc/vpnkit/vpnkit.env)" = "$inb"

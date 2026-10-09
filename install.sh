@@ -1052,9 +1052,11 @@ $listen443_6
 NGX
 grep -qxF "include $NGINX_STREAM;" /etc/nginx/nginx.conf || printf '\ninclude %s;\n' "$NGINX_STREAM" >>/etc/nginx/nginx.conf
 nginx -t -q || die "nginx -t не прошёл – проверьте /etc/nginx/nginx.conf"
+# reload, а не restart: через nginx на 443 идут REALITY, XHTTP и MTProto – restart рвал бы
+# все соединения; при reload старые воркеры дослуживают свои соединения.
 if has_systemd; then
   systemctl enable -q nginx
-  systemctl restart nginx
+  if systemctl is-active -q nginx; then systemctl reload nginx; else systemctl start nginx; fi
 else
   if pgrep -x nginx >/dev/null; then nginx -s reload; else nginx; fi
 fi
