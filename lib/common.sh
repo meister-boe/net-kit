@@ -97,9 +97,13 @@ VPNKIT_KEYS=(PANEL_PORT PANEL_PATH PANEL_USER PANEL_PASS API_TOKEN PUBLIC_IP REA
 VPNKIT_TLS=/etc/vpnkit/tls
 VPNKIT_LEGO=/etc/vpnkit/lego
 SITE_TLS=/etc/vpnkit/tls/site
-# Магазин (страница скачивания APK) – свои релизы в $STORE_DIR/releases, $STORE_DIR/current –
-# ссылка на текущий. Отдаётся на STORE_DOMAIN тем же nginx с сертификатом доменов сайта.
+# Магазин (страница скачивания сборок) – раздел на каждое приложение: релизы в
+# $STORE_PRODUCTS/ИМЯ/releases, $STORE_SITE/ИМЯ – ссылка на текущий; $STORE_SITE отдаётся на
+# STORE_DOMAIN (страница – $STORE_SITE/index.html, файлы – /ИМЯ/файл).
 STORE_DIR=/var/www/vpnkit-store
+STORE_SITE=$STORE_DIR/site
+STORE_PRODUCTS=$STORE_DIR/products
+store_names() { local d; for d in "$STORE_SITE"/*; do [[ -L $d ]] && basename "$d"; done; return 0; }
 
 # Forgejo (модуль git): код – /opt/forgejo/<версия>, данные и репозитории – $FORGEJO_HOME
 # (пользователь forgejo), настройки – $FORGEJO_CONF (root:forgejo, только чтение для службы).
@@ -127,32 +131,46 @@ cert_domains() { # домены общего сертификата: сайт, �
 html_esc() { sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g'; }
 html_unesc() { sed 's/&lt;/</g; s/&gt;/>/g; s/&quot;/"/g; s/&#39;/'"'"'/g; s/&amp;/\&/g'; }
 
-# gallery_page – index.html галереи: карточка на каждое приложение. Название – name из
-# манифеста (manifest.webmanifest у PWA, index.manifest.json у Godot), иначе <title>, иначе
-# имя; иконка – последняя не-maskable из манифеста или index.icon.png. Всё, что пришло из
-# файлов приложения, экранируется.
+# app_title КАТАЛОГ ИМЯ – название приложения: name из манифеста (manifest.webmanifest у PWA,
+# index.manifest.json у Godot), иначе <title>, иначе ИМЯ. app_icon КАТАЛОГ – путь иконки внутри
+# каталога: последняя не-maskable из манифеста или index.icon.png; пусто, если нет.
+app_manifest() { local m; for m in "$1/manifest.webmanifest" "$1/index.manifest.json"; do [[ -f $m ]] && { echo "$m"; return 0; }; done; return 0; }
+app_title() {
+  local m t=""; m=$(app_manifest "$1")
+  [[ -z $m ]] || t=$(jq -r '.name // .short_name // empty' "$m" 2>/dev/null || true)
+  [[ -n $t ]] || t=$(grep -o -m1 '<title>[^<]*' "$1/index.html" 2>/dev/null | sed 's/<title>//' | html_unesc || true)
+  printf '%s' "${t:-$2}" | head -c 80
+}
+app_icon() {
+  local m i=""; m=$(app_manifest "$1")
+  [[ -z $m ]] || i=$(jq -r '[.icons[]? | select((.purpose // "any") | test("maskable") | not) | .src] | last // empty' "$m" 2>/dev/null || true)
+  i=${i#/}
+  [[ $i =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\.(png|svg|webp|jpg)$ && -f $1/$i ]] || i=""
+  [[ -n $i || ! -f $1/index.icon.png ]] || i=index.icon.png
+  echo "$i"
+}
+# store_links ИМЯ – ссылки «Android» и «Windows» на раздел магазина, если там есть такие сборки.
+store_links() {
+  local l=""
+  [[ -n ${STORE_DOMAIN-} && -L $STORE_SITE/$1 ]] || return 0
+  if compgen -G "$STORE_SITE/$1/*.apk" >/dev/null; then l+="<a href=\"https://$STORE_DOMAIN/#$1\">Android</a>"; fi
+  if compgen -G "$STORE_SITE/$1/*.exe" >/dev/null; then l+="<a href=\"https://$STORE_DOMAIN/#$1\">Windows</a>"; fi
+  [[ -z $l ]] || echo "<div class=\"dl\">$l</div>"
+}
+
+# gallery_page – index.html галереи: карточка на каждое приложение со ссылкой на поддомен и,
+# если есть, на его раздел магазина. Всё, что пришло из файлов приложения, экранируется.
 gallery_page() {
-  local n d m title icon cards="" zone; zone=$(app_zone)
+  local n d title icon cards="" zone; zone=$(app_zone)
   install -d -m 755 "$APPS_GALLERY"
   rm -rf -- "$APPS_GALLERY/icons.new"; install -d -m 755 "$APPS_GALLERY/icons.new"
   for n in $(app_names); do
-    d=$APPS_ROOT/$n; title="" icon=""
-    for m in "$d/manifest.webmanifest" "$d/index.manifest.json"; do
-      [[ -f $m ]] || continue
-      title=$(jq -r '.name // .short_name // empty' "$m" 2>/dev/null || true)
-      icon=$(jq -r '[.icons[]? | select((.purpose // "any") | test("maskable") | not) | .src] | last // empty' "$m" 2>/dev/null || true)
-      break
-    done
-    [[ -n $title ]] || title=$(grep -o -m1 '<title>[^<]*' "$d/index.html" 2>/dev/null | sed 's/<title>//' | html_unesc || true)
-    [[ -n $title ]] || title=$n
-    icon=${icon#/}
-    [[ $icon =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\.(png|svg|webp|jpg)$ && -f $d/$icon ]] || icon=""
-    [[ -n $icon || ! -f $d/index.icon.png ]] || icon=index.icon.png
+    d=$APPS_ROOT/$n
+    title=$(app_title "$d" "$n" | html_esc); icon=$(app_icon "$d")
     if [[ -n $icon ]]; then
       install -m 644 "$d/$icon" "$APPS_GALLERY/icons.new/$n.${icon##*.}"; icon="icons/$n.${icon##*.}"
     fi
-    title=$(printf '%s' "$title" | head -c 80 | html_esc)
-    cards+="<a class=\"card\" href=\"https://$n.$zone/\">${icon:+<img src=\"$icon\" alt=\"\">}<span>$title</span></a>
+    cards+="<div class=\"card\"><a class=\"open\" href=\"https://$n.$zone/\">${icon:+<img src=\"$icon\" alt=\"\">}<span>$title</span></a>$(store_links "$n")</div>
 "
   done
   [[ -n $cards ]] || cards='<p>Nothing here yet.</p>'
@@ -165,9 +183,11 @@ gallery_page() {
 body{margin:0;min-height:100vh;font:16px/1.5 system-ui,sans-serif;background:#111;color:#eee}
 main{max-width:56rem;margin:0 auto;padding:2rem 1rem}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(10rem,1fr));gap:1rem}
-.card{display:flex;flex-direction:column;align-items:center;gap:.6rem;padding:1.2rem;border-radius:.8rem;
-background:#1d1d1d;color:#eee;text-decoration:none;text-align:center}
-.card:hover{background:#262626}.card img{width:96px;height:96px;border-radius:1.2rem;object-fit:cover}
+.card{display:flex;flex-direction:column;gap:.6rem;padding:1.2rem;border-radius:.8rem;background:#1d1d1d}
+.open{display:flex;flex-direction:column;align-items:center;gap:.6rem;color:#eee;text-decoration:none;text-align:center}
+.open:hover span{text-decoration:underline}.card img{width:96px;height:96px;border-radius:1.2rem;object-fit:cover}
+.dl{display:flex;gap:.5rem;justify-content:center;font-size:.85rem}
+.dl a{color:#8fd19e;text-decoration:none;padding:.15rem .6rem;border:1px solid #2e7d32;border-radius:1rem}
 </style></head>
 <body><main><h1>Apps</h1><div class="grid">
 $cards</div></main></body></html>
@@ -178,37 +198,49 @@ HTML
   chmod 644 "$APPS_GALLERY/index.html.new" && mv -f "$APPS_GALLERY/index.html.new" "$APPS_GALLERY/index.html"
 }
 
-# store_page КАТАЛОГ – index.html со ссылками на сборки каталога: *.apk (Android) и *.exe
-# (Windows) – имя, размер, SHA256. Без сборок – страница «скоро». Имена файлов – только
-# [A-Za-z0-9._-], в HTML они идут как есть.
+# store_page – $STORE_SITE/index.html: раздел на каждое приложение (заголовок – название
+# одноимённого приложения галереи или имя), в нём кнопка на каждую сборку *.apk (Android) и
+# *.exe (Windows): имя, размер, SHA256; сборки с debug в имени помечены как тестовые. Имена
+# файлов – только [A-Za-z0-9._-], в HTML они идут как есть.
 store_page() {
-  local dir=$1 f n os size sum items=""
-  for f in "$dir"/*.apk "$dir"/*.exe; do
-    [[ -f $f ]] || continue
-    n=${f##*/}
-    if [[ $n == *.apk ]]; then os=Android; else os=Windows; fi
-    [[ $n =~ ^[A-Za-z0-9._-]+$ ]] || die "Имя $n: допустимы только латиница, цифры, . _ -"
-    size=$(numfmt --to=iec --suffix=B --format=%.1f "$(stat -c %s "$f")")
-    sum=$(sha256sum "$f" | cut -d' ' -f1)
-    items+="<div class=\"apk\"><a class=\"btn\" href=\"$n\" download>Download for $os</a>
-<p class=\"name\">$n · $size</p><p class=\"sum\">SHA-256: $sum</p></div>
+  local p f n os size sum note items sections=""
+  install -d -m 755 "$STORE_SITE"
+  for p in $(store_names); do
+    items=""
+    for f in "$STORE_SITE/$p"/*.apk "$STORE_SITE/$p"/*.exe; do
+      [[ -f $f ]] || continue
+      n=${f##*/}
+      [[ $n =~ ^[A-Za-z0-9._-]+$ ]] || die "Имя $n: допустимы только латиница, цифры, . _ -"
+      if [[ $n == *.apk ]]; then os=Android; else os=Windows; fi
+      note=""; [[ $n != *[Dd]ebug* ]] || note='<p class="test">Test build (debug signature): a release build will need a reinstall.</p>'
+      size=$(numfmt --to=iec --suffix=B --format=%.1f "$(stat -c %s "$f")")
+      sum=$(sha256sum "$f" | cut -d' ' -f1)
+      items+="<div class=\"apk\"><a class=\"btn\" href=\"$p/$n\" download>Download for $os</a>
+<p class=\"name\">$n · $size</p>$note<p class=\"sum\">SHA-256: $sum</p></div>
+"
+    done
+    [[ -n $items ]] || continue
+    sections+="<section id=\"$p\"><h2>$( { [[ -n ${APP_DOMAIN-} && -L $APPS_ROOT/$p ]] && app_title "$APPS_ROOT/$p" "$p" || printf '%s' "$p"; } | html_esc)</h2>
+$items</section>
 "
   done
-  [[ -n $items ]] || items='<p>Builds for Android and Windows are coming soon.</p>'
-  cat >"$dir/index.html" <<HTML
+  [[ -n $sections ]] || sections='<p>Builds for Android and Windows are coming soon.</p>'
+  cat >"$STORE_SITE/index.html.new" <<HTML
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Download</title>
 <style>
-body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
-font:16px/1.5 system-ui,sans-serif;background:#111;color:#eee}
-main{max-width:36rem;padding:2rem 1rem;text-align:center}
+body{margin:0;min-height:100vh;font:16px/1.5 system-ui,sans-serif;background:#111;color:#eee}
+main{max-width:36rem;margin:0 auto;padding:2rem 1rem;text-align:center}
+section{margin:2.5rem 0;padding-top:1rem;border-top:1px solid #2a2a2a}
 .btn{display:inline-block;padding:.8rem 2.4rem;border-radius:.5rem;background:#2e7d32;color:#fff;
 text-decoration:none;font-weight:600}
-.apk{margin:2rem 0}.name{margin:.6rem 0 0}.sum{font:12px monospace;color:#999;word-break:break-all}
+.apk{margin:1.5rem 0}.name{margin:.6rem 0 0}.sum{font:12px monospace;color:#999;word-break:break-all}
+.test{color:#e0b050;font-size:.85rem;margin:.3rem 0}
 </style></head>
 <body><main><h1>Download</h1>
-$items</main></body></html>
+$sections</main></body></html>
 HTML
+  chmod 644 "$STORE_SITE/index.html.new" && mv -f "$STORE_SITE/index.html.new" "$STORE_SITE/index.html"
 }

@@ -792,18 +792,25 @@ install -d -m 755 "$ACME_ROOT" "$SITE_DIR" "$SITE_DIR/releases" "$SITE_DIR/relea
 install -m 644 "$SRC"/share/www/* "$SITE_DIR/releases/default/"
 if [[ -d $WWW && ! -L $WWW ]]; then rm -rf -- "$WWW"; fi   # старая раскладка: каталог с заглушкой
 if [[ ! -L $WWW ]]; then ln -sfn "$SITE_DIR/releases/default" "$WWW.new" && mv -T "$WWW.new" "$WWW"; fi
-# Галерея приложений: страница собирается из уже выложенных приложений (vpnctl app deploy).
+# Магазин: разделы выкладывает vpnctl store deploy; страница собирается из них. Прежняя
+# раскладка (один релиз на весь магазин) переезжает в legacy/ – не удаляется и не отдаётся.
+if [[ -n $STORE_DOMAIN ]]; then
+  install -d -m 755 "$STORE_DIR" "$STORE_SITE" "$STORE_PRODUCTS"
+  if [[ -e $STORE_DIR/releases || -L $STORE_DIR/current ]]; then
+    install -d -m 755 "$STORE_DIR/legacy"
+    for old in releases current; do
+      if [[ -e $STORE_DIR/$old || -L $STORE_DIR/$old ]]; then mv -T "$STORE_DIR/$old" "$STORE_DIR/legacy/$old"; fi
+    done
+    warn "Магазин теперь с разделами: прежние сборки – в $STORE_DIR/legacy, выложите их заново: vpnctl store deploy ИМЯ КАТАЛОГ"
+  fi
+fi
+# Галерея приложений: страница собирается из уже выложенных приложений (vpnctl app deploy);
+# после магазина – в карточках ссылки на его разделы.
 if [[ -n $APP_DOMAIN ]]; then
   install -d -m 755 "$APPS_ROOT" "$APPS_DATA" "$APPS_GALLERY"
   gallery_page
 fi
-# Магазин: релиз default – страница «скоро», APK выкладывает vpnctl site --store deploy.
-if [[ -n $STORE_DOMAIN ]]; then
-  install -d -m 755 "$STORE_DIR" "$STORE_DIR/releases" "$STORE_DIR/releases/default"
-  store_page "$STORE_DIR/releases/default"
-  chmod 644 "$STORE_DIR/releases/default/index.html"
-  if [[ ! -L $STORE_DIR/current ]]; then ln -sfn "$STORE_DIR/releases/default" "$STORE_DIR/current.new" && mv -T "$STORE_DIR/current.new" "$STORE_DIR/current"; fi
-fi
+if [[ -n $STORE_DOMAIN ]]; then store_page; fi
 
 # Заголовки сайта: изоляция origin (нужна многопоточному Godot – SharedArrayBuffer) и
 # запрет угадывания типов. Отдельным файлом: add_header во вложенных location не наследуется.
@@ -947,7 +954,7 @@ server {
     ssl_protocols TLSv1.2 TLSv1.3;
     set_real_ip_from 127.0.0.1;
     real_ip_header proxy_protocol;
-    root $STORE_DIR/current;
+    root $STORE_SITE;
     location / {
         add_header X-Content-Type-Options \"nosniff\" always;
         add_header Cache-Control \"no-cache\" always;

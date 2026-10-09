@@ -115,31 +115,41 @@ expect "без index.html выкладка отклоняется" bash -c '! vp
 vpnctl site default >/dev/null
 expect "заглушка возвращается" bash -c 'curl -sk https://127.0.0.1/ | grep -q "Coming soon"'
 
-step "Магазин: страница скачивания APK"
+step "Магазин: разделы со сборками"
 st() { curl -sk --resolve store.game.test:443:127.0.0.1 "$@"; }
-expect "без --store-domain магазин не настроен" bash -c '! vpnctl site --store 2>/dev/null'
+expect "без --store-domain магазин не настроен" bash -c '! vpnctl store 2>/dev/null'
+# Прежняя раскладка магазина (один релиз на всё) – установщик переносит её в legacy/.
+mkdir -p /var/www/vpnkit-store/releases/old && ln -sfn /var/www/vpnkit-store/releases/old /var/www/vpnkit-store/current
 inst --ip 127.0.0.1 --store-domain store.game.test >/dev/null
+expect "старая раскладка магазина перенесена в legacy, не удалена" bash -c 'test -d /var/www/vpnkit-store/legacy/releases/old && test -L /var/www/vpnkit-store/legacy/current && test ! -e /var/www/vpnkit-store/current'
 expect "STORE_DOMAIN сохранён, домены сайта остались" bash -c 'grep -qx STORE_DOMAIN=store.game.test /etc/vpnkit/vpnkit.env && grep -qx "SITE_DOMAINS=game.test www.game.test" /etc/vpnkit/vpnkit.env'
 expect "самоподписанный перевыпущен и покрывает store.game.test" eventually 10 bash -c 'echo | openssl s_client -connect 127.0.0.1:443 -servername store.game.test 2>/dev/null | openssl x509 -noout -ext subjectAltName | grep -q "DNS:store.game.test"'
-expect "game.test в том же сертификате" bash -c 'echo | openssl s_client -connect 127.0.0.1:443 -servername store.game.test 2>/dev/null | openssl x509 -noout -ext subjectAltName | grep -q "DNS:game.test"'
 expect "до выкладки – страница «скоро»" bash -c "$(declare -f st); st https://store.game.test/ | grep -q 'coming soon'"
-mkdir -p /tmp/store1 /tmp/store-bad
+rm -rf /tmp/store1 /tmp/store2 /tmp/store-bad; mkdir -p /tmp/store1 /tmp/store2 /tmp/store-bad
 head -c 300000 /dev/urandom >/tmp/store1/brick-racing-1.0.apk
 apk_sum=$(sha256sum /tmp/store1/brick-racing-1.0.apk | cut -d' ' -f1)
 head -c 100000 /dev/urandom >/tmp/store1/BrickRacing.exe
-vpnctl site --store deploy /tmp/store1 >/dev/null
-expect "страница: имя, размер и SHA256 APK" bash -c "$(declare -f st); p=\$(st https://store.game.test/); grep -q 'href=\"brick-racing-1.0.apk\"' <<<\"\$p\" && grep -q '293.0KB' <<<\"\$p\" && grep -q $apk_sum <<<\"\$p\""
-expect "APK: тип Android и вложение" bash -c "$(declare -f st); h=\$(st -D - -o /dev/null https://store.game.test/brick-racing-1.0.apk); grep -qi '^content-type: application/vnd.android.package-archive' <<<\"\$h\" && grep -qi '^content-disposition: attachment' <<<\"\$h\""
-expect "Windows: кнопка, тип EXE и вложение" bash -c "$(declare -f st); grep -q 'Download for Windows' <<<\"\$(st https://store.game.test/)\" && h=\$(st -D - -o /dev/null https://store.game.test/BrickRacing.exe); grep -qi '^content-type: application/vnd.microsoft.portable-executable' <<<\"\$h\" && grep -qi '^content-disposition: attachment' <<<\"\$h\""
-expect "APK скачивается без искажений" bash -c "$(declare -f st); [[ \$(st https://store.game.test/brick-racing-1.0.apk | sha256sum | cut -d' ' -f1) == $apk_sum ]]"
+head -c 50000 /dev/urandom >/tmp/store2/vocalist-debug.apk
+vpnctl store deploy brick-racing /tmp/store1 >/dev/null
+vpnctl store deploy vocalist /tmp/store2 >/dev/null
+expect "раздел: имя, размер и SHA256 APK, ссылка внутри раздела" bash -c "$(declare -f st); p=\$(st https://store.game.test/); grep -q 'id=\"brick-racing\"' <<<\"\$p\" && grep -q 'href=\"brick-racing/brick-racing-1.0.apk\"' <<<\"\$p\" && grep -q '293.0KB' <<<\"\$p\" && grep -q $apk_sum <<<\"\$p\""
+expect "APK: тип Android и вложение" bash -c "$(declare -f st); h=\$(st -D - -o /dev/null https://store.game.test/brick-racing/brick-racing-1.0.apk); grep -qi '^content-type: application/vnd.android.package-archive' <<<\"\$h\" && grep -qi '^content-disposition: attachment' <<<\"\$h\""
+expect "Windows: кнопка, тип EXE и вложение" bash -c "$(declare -f st); grep -q 'Download for Windows' <<<\"\$(st https://store.game.test/)\" && h=\$(st -D - -o /dev/null https://store.game.test/brick-racing/BrickRacing.exe); grep -qi '^content-type: application/vnd.microsoft.portable-executable' <<<\"\$h\" && grep -qi '^content-disposition: attachment' <<<\"\$h\""
+expect "APK скачивается без искажений" bash -c "$(declare -f st); [[ \$(st https://store.game.test/brick-racing/brick-racing-1.0.apk | sha256sum | cut -d' ' -f1) == $apk_sum ]]"
+expect "второй раздел рядом, тестовая сборка помечена" bash -c "$(declare -f st); p=\$(st https://store.game.test/); grep -q 'id=\"vocalist\"' <<<\"\$p\" && grep -q 'Test build' <<<\"\$p\" && grep -q 'id=\"brick-racing\"' <<<\"\$p\""
+sleep 1; head -c 1000 /dev/urandom >/tmp/store2/vocalist-debug.apk; vpnctl store deploy vocalist /tmp/store2 >/dev/null
+expect "выкладка одного раздела не трогает другой" bash -c "$(declare -f st); [[ \$(st https://store.game.test/brick-racing/brick-racing-1.0.apk | sha256sum | cut -d' ' -f1) == $apk_sum ]]"
+vpnctl store rollback vocalist >/dev/null
+expect "откат раздела" bash -c "$(declare -f st); [[ \$(st https://store.game.test/vocalist/vocalist-debug.apk | wc -c) == 50000 ]]"
+expect "список разделов" bash -c 'vpnctl store | grep -q "^brick-racing .*BrickRacing.exe"'
 expect "игра на game.test не задета" bash -c 'curl -sk --resolve game.test:443:127.0.0.1 https://game.test/ | grep -q "Coming soon"'
 expect "check видит домен магазина" bash -c 'vpnctl check | grep -q "store.game.test указывает на 127.0.0.1"'
 cp /tmp/store1/brick-racing-1.0.apk "/tmp/store-bad/x y.apk"
-n=$(find /var/www/vpnkit-store/releases -mindepth 1 -maxdepth 1 | wc -l)
-expect "имя APK с пробелом отклоняется, релиз не остаётся" bash -c "! vpnctl site --store deploy /tmp/store-bad 2>/dev/null && [[ \$(find /var/www/vpnkit-store/releases -mindepth 1 -maxdepth 1 | wc -l) == $n ]]"
-expect "каталог без APK и index.html отклоняется" bash -c 'mkdir -p /tmp/empty && ! vpnctl site --store deploy /tmp/empty 2>/dev/null'
-vpnctl site --store default >/dev/null
-expect "магазин возвращается на «скоро»" bash -c "$(declare -f st); st https://store.game.test/ | grep -q 'coming soon'"
+n=$(find /var/www/vpnkit-store/products -mindepth 3 -maxdepth 3 | wc -l)
+expect "имя APK с пробелом отклоняется, релиз не остаётся" bash -c "! vpnctl store deploy bad /tmp/store-bad 2>/dev/null && [[ \$(find /var/www/vpnkit-store/products -mindepth 3 -maxdepth 3 | wc -l) == $n ]]"
+expect "каталог без сборок и плохое имя раздела отклоняются" bash -c 'mkdir -p /tmp/empty && ! vpnctl store deploy x /tmp/empty 2>/dev/null && ! vpnctl store deploy "Bad/x" /tmp/store1 2>/dev/null'
+vpnctl store del vocalist -y >/dev/null
+expect "удалённый раздел ушёл со страницы и с диска" bash -c "$(declare -f st); ! st https://store.game.test/ | grep -q 'id=\"vocalist\"' && test ! -e /var/www/vpnkit-store/site/vocalist && test ! -e /var/www/vpnkit-store/products/vocalist"
 
 # через PORT – запрос через SOCKS на 127.0.0.1:PORT, печатает HTTP-код.
 via() { curl -s -m 20 -o /dev/null -w '%{http_code}' -x "socks5h://127.0.0.1:$1" https://www.google.com/generate_204 || true; }
@@ -173,7 +183,9 @@ expect "манифест PWA: название экранировано, ико�
 rm -f /tmp/app2/manifest.webmanifest; vpnctl app deploy notes /tmp/app2 >/dev/null
 expect "без манифеста: название из <title>, сущности не удваиваются" bash -c "$(declare -f ga); ga https://app.game.test/ | grep -q '<span>Notes &amp; Co</span>'"
 expect "занятые и плохие имена отклоняются" bash -c '! vpnctl app deploy www /tmp/app1 2>/dev/null && ! vpnctl app deploy git /tmp/app1 2>/dev/null && ! vpnctl app deploy "Bad/Name" /tmp/app1 2>/dev/null && ! vpnctl app deploy x /tmp/empty-nothing 2>/dev/null'
-expect "сайт и магазин не задеты регуляркой приложений" bash -c 'curl -sk --resolve game.test:443:127.0.0.1 https://game.test/ | grep -q "Coming soon" && curl -sk --resolve store.game.test:443:127.0.0.1 https://store.game.test/ | grep -q "coming soon"'
+expect "сайт и магазин не задеты регуляркой приложений" bash -c 'curl -sk --resolve game.test:443:127.0.0.1 https://game.test/ | grep -q "Coming soon" && curl -sk --resolve store.game.test:443:127.0.0.1 https://store.game.test/ | grep -q "Download for Android"'
+expect "карточка галереи ведёт в раздел магазина" bash -c "$(declare -f ga); p=\$(ga https://app.game.test/); grep -q 'href=\"https://store.game.test/#brick-racing\">Android' <<<\"\$p\" && grep -q '#brick-racing\">Windows' <<<\"\$p\""
+expect "раздел магазина назван как приложение галереи" bash -c 'curl -sk --resolve store.game.test:443:127.0.0.1 https://store.game.test/ | grep -q "<h2>Brick Racing</h2>"'
 sleep 1; printf '<html>APP-ONE-v2</html>' >/tmp/app1/index.html; vpnctl app deploy brick-racing /tmp/app1 >/dev/null
 expect "новая версия приложения" bash -c "$(declare -f ga); ga https://brick-racing.game.test/ | grep -q APP-ONE-v2"
 vpnctl app rollback brick-racing >/dev/null

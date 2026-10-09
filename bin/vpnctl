@@ -11,8 +11,8 @@
 #   vpnctl cert [renew [--now] | sync]
 #   vpnctl rotate [-y]
 #   vpnctl firewall [apply | open ПОРТ/tcp|udp | close ПОРТ/tcp|udp]
-#   vpnctl site [--store] [deploy КАТАЛОГ | rollback | default] – сайт-приманка (веб-игра)
-#                                          или магазин: страница скачивания APK
+#   vpnctl site [deploy КАТАЛОГ | rollback | default] – сайт-приманка (веб-игра)
+#   vpnctl store [deploy ИМЯ КАТАЛОГ | rollback ИМЯ | del ИМЯ [-y]] – магазин: сборки .apk/.exe
 #   vpnctl app [deploy ИМЯ КАТАЛОГ | rollback ИМЯ | del ИМЯ [-y]] – галерея веб-приложений
 #   vpnctl git [admin ИМЯ]                  – Forgejo: статус; администратор со случайным паролем
 #   vpnctl backup [--recipient age1...]
@@ -401,9 +401,9 @@ cmd_rotate() {
 
 # Релизы сайта в $SITE_DIR/releases/<время>, /var/www/vpnkit – ссылка на текущий; смена –
 # атомарной подменой ссылки. Хранятся default и три последних своих релиза.
-# С --store то же для магазина: $STORE_DIR/releases, ссылка $STORE_DIR/current; в релизе –
-# сборки .apk и .exe, страницу скачивания (имя, размер, SHA256) vpnctl пишет сам, если нет своей.
-SITE_DIR=/var/www/vpnkit-site; SITE_LINK=/var/www/vpnkit; SITE_KEEP=3; SITE_NAME=Сайт
+# Та же механика – у разделов магазина и приложений галереи (SITE_* переопределяют cmd_store и
+# cmd_app; SITE_NEED – что обязано быть в выкладываемом каталоге).
+SITE_DIR=/var/www/vpnkit-site; SITE_LINK=/var/www/vpnkit; SITE_KEEP=3; SITE_NAME=Сайт; SITE_NEED=index
 
 site_current() { basename "$(readlink -f "$SITE_LINK")"; }
 site_activate() { # релиз
@@ -417,28 +417,25 @@ site_releases() { # свои релизы, новые первыми
 
 cmd_site() {
   local rel cur
-  if [[ ${1-} == --store ]]; then
-    shift
-    [[ -n ${STORE_DOMAIN-} ]] || die "Магазин не настроен: ./install.sh --store-domain ДОМЕН"
-    SITE_DIR=$STORE_DIR; SITE_LINK=$STORE_DIR/current; SITE_NAME=Магазин
-  fi
   case ${1-} in
     "")
       cur=$(site_current); echo "Текущий релиз: $cur"
       echo "Свои релизы: $(site_releases | tr '\n' ' ')" ;;
     deploy)
-      local src=${2-} builds; builds=$(compgen -G "${2-}/*.apk"; compgen -G "${2-}/*.exe") || true
-      if [[ $SITE_DIR == "$STORE_DIR" ]]; then
-        [[ -d $src && ( -f $src/index.html || -n $builds ) ]] || die "vpnctl site --store deploy КАТАЛОГ – в каталоге нужен .apk, .exe или index.html"
+      local src=${2-} f builds; builds=$(compgen -G "${2-}/*.apk"; compgen -G "${2-}/*.exe") || true
+      if [[ $SITE_NEED == builds ]]; then
+        [[ -d $src && -n $builds ]] || die "$SITE_NAME: в каталоге нужны сборки .apk или .exe"
+        for f in "$src"/*.apk "$src"/*.exe; do
+          [[ -f $f ]] || continue
+          [[ ${f##*/} =~ ^[A-Za-z0-9._-]+$ ]] || die "Имя ${f##*/}: допустимы только латиница, цифры, . _ -"
+        done
       else
-        [[ -d $src && -f $src/index.html ]] || die "vpnctl site deploy КАТАЛОГ – в каталоге нужен index.html"
+        [[ -d $src && -f $src/index.html ]] || die "$SITE_NAME: в каталоге нужен index.html"
       fi
+      install -d -m 755 "$SITE_DIR" "$SITE_DIR/releases"
       rel=$(date +%Y%m%d-%H%M%S)
       [[ ! -e $SITE_DIR/releases/$rel ]] || rel="$rel-$$"
       cp -r --no-preserve=mode,ownership "$src" "$SITE_DIR/releases/$rel"
-      if [[ $SITE_DIR == "$STORE_DIR" && ! -f $src/index.html ]]; then
-        (store_page "$SITE_DIR/releases/$rel") || { rm -rf -- "${SITE_DIR:?}/releases/$rel"; exit 1; }
-      fi
       chown -R root:root "$SITE_DIR/releases/$rel"
       find "$SITE_DIR/releases/$rel" -type d -exec chmod 755 {} + -o -type f -exec chmod 644 {} +
       site_activate "$rel"
@@ -452,7 +449,46 @@ cmd_site() {
       [[ -n $rel ]] || die "Нет релиза старше $cur – откатываться некуда (vpnctl site default – заглушка)"
       site_activate "$rel" ;;
     default) site_activate default ;;
-    *) die "vpnctl site [--store] [deploy КАТАЛОГ | rollback | default]" ;;
+    *) die "vpnctl site [deploy КАТАЛОГ | rollback | default]" ;;
+  esac
+}
+
+# ---------- магазин ----------
+
+# Раздел ИМЯ – свои релизы в $STORE_PRODUCTS/ИМЯ/releases (три последних, откат), ссылка
+# $STORE_SITE/ИМЯ – на текущий; страница магазина (и ссылки в галерее) пересобираются после
+# каждого изменения. ИМЯ лучше брать как у приложения галереи – тогда у раздела его название.
+cmd_store() {
+  [[ -n ${STORE_DOMAIN-} ]] || die "Магазин не настроен: ./install.sh --store-domain ДОМЕН"
+  local name=${2-} p
+  if [[ -n ${1-} ]]; then
+    [[ $name =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "Имя раздела: строчная латиница, цифры, -, до 31 знака"
+    SITE_DIR=$STORE_PRODUCTS/$name; SITE_LINK=$STORE_SITE/$name; SITE_NAME="Магазин, $name"; SITE_NEED=builds
+  fi
+  case ${1-} in
+    "")
+      for p in $(store_names); do
+        printf '%-20s релиз %-18s %s\n' "$p" "$(basename "$(readlink -f "$STORE_SITE/$p")")" \
+          "$(cd "$STORE_SITE/$p" && ls -- *.apk *.exe 2>/dev/null | tr '\n' ' ')"
+      done ;;
+    deploy)
+      cmd_site deploy "${3-}"
+      store_page; [[ -z ${APP_DOMAIN-} ]] || gallery_page ;;
+    rollback)
+      [[ -L $SITE_LINK ]] || die "Нет раздела $name"
+      cmd_site rollback
+      store_page; [[ -z ${APP_DOMAIN-} ]] || gallery_page ;;
+    del)
+      [[ -L $SITE_LINK || -d $SITE_DIR ]] || die "Нет раздела $name"
+      if [[ ${3-} != -y ]]; then
+        [[ -t 0 ]] || die "Без терминала удаление только с -y"
+        local ans=""; read -rp "Удалить раздел $name со всеми сборками? [y/N] " ans
+        [[ $ans =~ ^[yYдД]$ ]] || { echo "Отменено."; return 0; }
+      fi
+      rm -f -- "$SITE_LINK"; rm -rf -- "${SITE_DIR:?}"
+      store_page; [[ -z ${APP_DOMAIN-} ]] || gallery_page
+      say "Раздел $name удалён" ;;
+    *) die "vpnctl store [deploy ИМЯ КАТАЛОГ | rollback ИМЯ | del ИМЯ [-y]]" ;;
   esac
 }
 
@@ -481,9 +517,8 @@ cmd_app() {
       done ;;
     deploy)
       local new=0; [[ -L $SITE_LINK ]] || new=1
-      install -d -m 755 "$SITE_DIR/releases"
       cmd_site deploy "${3-}"
-      gallery_page
+      gallery_page; [[ -z ${STORE_DOMAIN-} ]] || store_page
       if [[ $new == 1 ]]; then
         # Новый поддомен – в общий сертификат (Let's Encrypt или самоподписанный).
         CERT_DOMAINS=$(cert_domains | paste -sd " " -)
@@ -494,7 +529,7 @@ cmd_app() {
     rollback)
       [[ -L $SITE_LINK ]] || die "Нет приложения $name"
       cmd_site rollback
-      gallery_page ;;
+      gallery_page; [[ -z ${STORE_DOMAIN-} ]] || store_page ;;
     del)
       [[ -L $SITE_LINK || -d $SITE_DIR ]] || die "Нет приложения $name"
       if [[ ${3-} != -y ]]; then
@@ -503,7 +538,7 @@ cmd_app() {
         [[ $ans =~ ^[yYдД]$ ]] || { echo "Отменено."; return 0; }
       fi
       rm -f -- "$SITE_LINK"; rm -rf -- "${SITE_DIR:?}"
-      gallery_page
+      gallery_page; [[ -z ${STORE_DOMAIN-} ]] || store_page
       say "Приложение $name удалено" ;;
     *) die "vpnctl app [deploy ИМЯ КАТАЛОГ | rollback ИМЯ | del ИМЯ [-y]]" ;;
   esac
@@ -846,6 +881,7 @@ case $key in
   "site "*) shift; cmd_site "$@" ;;
   "git "*) shift; cmd_git "$@" ;;
   "app "*) shift; cmd_app "$@" ;;
+  "store "*) shift; cmd_store "$@" ;;
   "backup "*) shift; cmd_backup "$@" ;;
   "version "*) cmd_version ;;
   *) usage ;;

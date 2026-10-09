@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# game-push.sh – выкладывает сборки игры одной командой: КАТАЛОГ/web – на сайт,
-# КАТАЛОГ/android/*.apk и КАТАЛОГ/windows/*.exe – в магазин (через site-push.sh). Часть, которая не изменилась
+# game-push.sh – выкладывает сборки игры одной командой: КАТАЛОГ/web – на сайт и в
+# приложение галереи ИМЯ (если галерея есть), КАТАЛОГ/android/*.apk и КАТАЛОГ/windows/*.exe –
+# в раздел магазина ИМЯ (через site-push.sh). ИМЯ – GAME_NAME или имя каталога игры
+# (для .../brick-racing/build – brick-racing). Часть, которая не изменилась
 # (SHA256 файлов совпадают с текущим релизом на сервере), пропускается – одинаковые
 # релизы не вытесняют прежние, к которым можно откатиться. Выкладывается чистая копия:
 # без служебных *.import Godot, скрытых файлов и отладочных сборок (debug в имени); если на
@@ -15,6 +17,10 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 GAME=${1:?каталог игры с web/ и/или android/}
 HOST=${2:-${VPNKIT_HOST:?укажите сервер: root@IP вторым аргументом или в VPNKIT_HOST}}
 read -ra SSH_OPTS <<<"${VPNKIT_SSH:-}"
+GAME=${GAME%/}
+NAME=${GAME_NAME:-$(basename "$GAME")}
+[[ $NAME != build ]] || NAME=$(basename "$(dirname "$GAME")")
+[[ $NAME =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || { echo "Имя игры $NAME не годится – задайте GAME_NAME (строчная латиница, цифры, -)" >&2; exit 1; }
 
 [[ -f $GAME/web/index.html ]] || compgen -G "$GAME/android/*.apk" >/dev/null || compgen -G "$GAME/windows/*.exe" >/dev/null ||
   { echo "В $GAME нет web/index.html, android/*.apk и windows/*.exe" >&2; exit 1; }
@@ -45,13 +51,20 @@ if [[ -d $STAGE/web ]]; then
   else
     "$HERE/site-push.sh" "$STAGE/web" "$HOST"; pushed=1
   fi
+  if ssh -n "${SSH_OPTS[@]}" "$HOST" "test -d /var/www/vpnkit-apps"; then
+    if [[ $(local_list "$STAGE/web") == "$(remote_list "/var/www/vpnkit-apps/$NAME")" ]]; then
+      echo "==> Галерея: приложение $NAME не изменилось – пропускаю"
+    else
+      "$HERE/site-push.sh" --app "$NAME" "$STAGE/web" "$HOST"; pushed=1
+    fi
+  fi
 fi
 if [[ -d $STAGE/store ]]; then
   # В магазине сравниваются только сборки: страницу скачивания сервер пишет сам.
-  if [[ $(local_list "$STAGE/store" | grep -E '\.(apk|exe)$') == "$(remote_list /var/www/vpnkit-store/current | grep -E '\.(apk|exe)$')" ]]; then
-    echo "==> Магазин: сборки Android и Windows не изменились – пропускаю"
+  if [[ $(local_list "$STAGE/store") == "$(remote_list "/var/www/vpnkit-store/site/$NAME" | grep -E '\.(apk|exe)$')" ]]; then
+    echo "==> Магазин: сборки $NAME для Android и Windows не изменились – пропускаю"
   else
-    "$HERE/site-push.sh" --store "$STAGE/store" "$HOST"; pushed=1
+    "$HERE/site-push.sh" --store "$NAME" "$STAGE/store" "$HOST"; pushed=1
   fi
 fi
 if [[ $pushed == 0 ]]; then echo "Нечего выкладывать: на сервере те же сборки."; fi
