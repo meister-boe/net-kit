@@ -13,7 +13,7 @@ git clone <ваш репозиторий> vpnkit && cd vpnkit
 ./install.sh --ip 203.0.113.10 [--sni addons.mozilla.org] [--xhttp-sni www.samsung.com] \
              [--mtproto-sni www.cloudflare.com] [--vless-enc] [--firewall] [--no-acme] \
              [--site-domain example.org --site-domain www.example.org] [--store-domain store.example.org] \
-             [--git-domain git.example.org [--git-ssh-port 2222]]
+             [--git-domain git.example.org [--git-ssh-port 2222]] [--app-domain app.example.org]
 ```
 
 | Что | Где |
@@ -118,6 +118,25 @@ SHA-256 файлов совпадают с текущим релизом на с
 VPNKIT_HOST=root@203.0.113.10 VPNKIT_SSH="-i ~/.ssh/key -o IdentitiesOnly=yes" \
   tools/game-push.sh ~/games/brick-racing
 ```
+
+## Галерея веб-приложений
+
+`--app-domain app.example.org` – галерея: на `app.example.org` карточки приложений, а каждое
+приложение живёт на своём поддомене `ИМЯ.example.org`. Так у него свои разрешения браузера
+(микрофон, камера), хранилище, cookie и service worker – приложения друг друга не видят.
+Нужна DNS-запись `*` на сервер; домен нового приложения при первой выкладке сам попадает в
+общий сертификат. Имена, занятые сайтом, магазином, git и галереей, не принимаются.
+
+Название и иконка карточки – из манифеста (`manifest.webmanifest` у PWA,
+`index.manifest.json` у Godot), иначе из `<title>`. Заголовки и кэш – как у сайта:
+многопоточные сборки Godot работают, service worker и манифест не кэшируются.
+
+```bash
+VPNKIT_HOST=root@203.0.113.10 VPNKIT_SSH="-i ~/.ssh/key -o IdentitiesOnly=yes" \
+  tools/site-push.sh --app vocalist ./build/web     # → https://vocalist.example.org/
+```
+
+На сервере: `vpnctl app` – список с адресами, `vpnctl app rollback ИМЯ`, `vpnctl app del ИМЯ`.
 
 ## Forgejo (свой git)
 

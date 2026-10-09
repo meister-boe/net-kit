@@ -22,8 +22,8 @@ field() { api_list | jq -r --arg e "$1" "map(select(.email == \$e))[0].$2"; }
 
 step "Установка"
 # Домены сайта для теста: в контейнере их «DNS» – /etc/hosts.
-grep -q game.test /etc/hosts || echo "127.0.0.1 game.test www.game.test store.game.test git.game.test" >>/etc/hosts
-inst --ip 127.0.0.1 --site-domain game.test --site-domain www.game.test --git-domain git.game.test
+grep -q game.test /etc/hosts || echo "127.0.0.1 game.test www.game.test store.game.test git.game.test app.game.test brick-racing.game.test notes.game.test" >>/etc/hosts
+inst --ip 127.0.0.1 --site-domain game.test --site-domain www.game.test --git-domain git.game.test --app-domain app.game.test
 expect "vpnctl в PATH" command -v vpnctl
 expect "3X-UI в /opt" test -x /opt/3x-ui/current/x-ui
 expect "панель работает от xui" pgrep -u xui -f '^/opt/3x-ui/current/x-ui'
@@ -152,6 +152,36 @@ client() { # ссылка порт – поднимает клиента Xray, �
   "$XRAY" run -c "/tmp/client-$2.json" >"/tmp/client-$2.log" 2>&1 &
   echo $!
 }
+
+step "Галерея приложений"
+ga() { curl -sk --resolve app.game.test:443:127.0.0.1 --resolve brick-racing.game.test:443:127.0.0.1 --resolve notes.game.test:443:127.0.0.1 "$@"; }
+expect "пустая галерея" bash -c "$(declare -f ga); ga https://app.game.test/ | grep -q 'Nothing here yet'"
+rm -rf /tmp/app1 /tmp/app2; mkdir -p /tmp/app1 /tmp/app2
+printf '<html><title>ignored</title>APP-ONE</html>' >/tmp/app1/index.html
+printf '{"name":"Brick Racing","icons":[{"src":"index.144x144.png"},{"src":"index.512x512.png"}]}' >/tmp/app1/index.manifest.json
+head -c 500 /dev/urandom >/tmp/app1/index.512x512.png
+printf '<html><title>Notes &amp; Co</title>APP-TWO</html>' >/tmp/app2/index.html
+printf '{"name":"<script>x</script>","icons":[{"src":"/pwa-512.png","purpose":"any"},{"src":"pwa-512-m.png","purpose":"maskable"}]}' >/tmp/app2/manifest.webmanifest
+head -c 300 /dev/urandom >/tmp/app2/pwa-512.png
+vpnctl app deploy brick-racing /tmp/app1 >/dev/null
+vpnctl app deploy notes /tmp/app2 >/dev/null
+expect "приложение на своём поддомене с заголовками Godot" bash -c "$(declare -f ga); h=\$(ga -D - https://brick-racing.game.test/); grep -q APP-ONE <<<\"\$h\" && grep -qi '^cross-origin-embedder-policy: require-corp' <<<\"\$h\""
+expect "второе приложение – на своём поддомене" bash -c "$(declare -f ga); ga https://notes.game.test/ | grep -q APP-TWO"
+expect "сертификат перевыпущен и покрывает поддомены приложений" eventually 10 bash -c 'c=$(echo | openssl s_client -connect 127.0.0.1:443 -servername notes.game.test 2>/dev/null | openssl x509 -noout -ext subjectAltName); grep -q "DNS:notes.game.test" <<<"$c" && grep -q "DNS:brick-racing.game.test" <<<"$c" && grep -q "DNS:app.game.test" <<<"$c"'
+expect "карточка: ссылка на поддомен, название и иконка из манифеста Godot" bash -c "$(declare -f ga); p=\$(ga https://app.game.test/); grep -q 'href=\"https://brick-racing.game.test/\"' <<<\"\$p\" && grep -q 'Brick Racing' <<<\"\$p\" && grep -q 'src=\"icons/brick-racing.png\"' <<<\"\$p\" && [[ \$(ga -o /dev/null -w '%{http_code}' https://app.game.test/icons/brick-racing.png) == 200 ]]"
+expect "манифест PWA: название экранировано, иконка не maskable" bash -c "$(declare -f ga); p=\$(ga https://app.game.test/); grep -q '&lt;script&gt;x&lt;/script&gt;' <<<\"\$p\" && ! grep -q '<script>x' <<<\"\$p\" && cmp -s <(ga https://app.game.test/icons/notes.png) /tmp/app2/pwa-512.png"
+rm -f /tmp/app2/manifest.webmanifest; vpnctl app deploy notes /tmp/app2 >/dev/null
+expect "без манифеста: название из <title>, сущности не удваиваются" bash -c "$(declare -f ga); ga https://app.game.test/ | grep -q '<span>Notes &amp; Co</span>'"
+expect "занятые и плохие имена отклоняются" bash -c '! vpnctl app deploy www /tmp/app1 2>/dev/null && ! vpnctl app deploy git /tmp/app1 2>/dev/null && ! vpnctl app deploy "Bad/Name" /tmp/app1 2>/dev/null && ! vpnctl app deploy x /tmp/empty-nothing 2>/dev/null'
+expect "сайт и магазин не задеты регуляркой приложений" bash -c 'curl -sk --resolve game.test:443:127.0.0.1 https://game.test/ | grep -q "Coming soon" && curl -sk --resolve store.game.test:443:127.0.0.1 https://store.game.test/ | grep -q "coming soon"'
+sleep 1; printf '<html>APP-ONE-v2</html>' >/tmp/app1/index.html; vpnctl app deploy brick-racing /tmp/app1 >/dev/null
+expect "новая версия приложения" bash -c "$(declare -f ga); ga https://brick-racing.game.test/ | grep -q APP-ONE-v2"
+vpnctl app rollback brick-racing >/dev/null
+expect "откат приложения" bash -c "$(declare -f ga); ga https://brick-racing.game.test/ | grep -q 'APP-ONE<'"
+expect "список приложений с адресами" bash -c 'vpnctl app | grep -q "^notes .*https://notes.game.test/"'
+vpnctl app del notes -y >/dev/null
+expect "удалённое приложение ушло из галереи и с диска" bash -c "$(declare -f ga); ! ga https://app.game.test/ | grep -q notes.game.test && test ! -e /var/www/vpnkit-apps/notes && test ! -e /var/www/vpnkit-apps-releases/notes && test ! -e /var/www/vpnkit-apps-gallery/icons/notes.png"
+expect "check без проблем с галереей" bash -c 'vpnctl check >/tmp/check-apps.out 2>&1 || { grep -E "✗|Проблем" /tmp/check-apps.out; false; }'
 
 step "Forgejo"
 gc() { curl -sk --resolve git.game.test:443:127.0.0.1 "$@"; }

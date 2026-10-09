@@ -34,6 +34,7 @@ expect "nginx -t проходит" nginx -t -q
 expect "нет сайта vpnkit в nginx" test ! -e /etc/nginx/conf.d/vpnkit.conf
 expect "нет приманки" test ! -e /var/www/vpnkit
 expect "нет магазина" test ! -e /var/www/vpnkit-store
+expect "нет галереи приложений" bash -c 'test ! -e /var/www/vpnkit-apps && test ! -e /var/www/vpnkit-apps-releases && test ! -e /var/www/vpnkit-apps-gallery'
 expect "Forgejo остановлен, /opt/forgejo удалён" bash -c '! pgrep -u forgejo >/dev/null && test ! -e /opt/forgejo'
 expect "репозитории Forgejo на месте" test -d /var/lib/forgejo/repos/boe/probe.git
 expect "стандартный сайт nginx возвращён" test -L /etc/nginx/sites-enabled/default

@@ -13,6 +13,7 @@
 #   vpnctl firewall [apply | open ПОРТ/tcp|udp | close ПОРТ/tcp|udp]
 #   vpnctl site [--store] [deploy КАТАЛОГ | rollback | default] – сайт-приманка (веб-игра)
 #                                          или магазин: страница скачивания APK
+#   vpnctl app [deploy ИМЯ КАТАЛОГ | rollback ИМЯ | del ИМЯ [-y]] – галерея веб-приложений
 #   vpnctl git [admin ИМЯ]                  – Forgejo: статус; администратор со случайным паролем
 #   vpnctl backup [--recipient age1...]
 #   vpnctl version
@@ -455,6 +456,59 @@ cmd_site() {
   esac
 }
 
+# ---------- галерея приложений ----------
+
+# Приложение ИМЯ – свои релизы в $APPS_DATA/ИМЯ/releases (как у сайта: три последних, откат),
+# $APPS_ROOT/ИМЯ – ссылка на текущий, отдаётся на https://ИМЯ.<зона APP_DOMAIN>/. Новое
+# приложение добавляет свой домен в общий сертификат; страница галереи пересобирается после
+# каждого изменения.
+cmd_app() {
+  [[ -n ${APP_DOMAIN-} ]] || die "Галерея не настроена: ./install.sh --app-domain ДОМЕН"
+  local name=${2-} d
+  if [[ -n ${1-} ]]; then
+    [[ $name =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "Имя приложения: строчная латиница, цифры, -, до 31 знака"
+    local fq taken; fq=$name.$(app_zone)
+    for taken in ${SITE_DOMAINS-} ${STORE_DOMAIN-} ${GIT_DOMAIN-} $APP_DOMAIN; do
+      [[ $fq != "$taken" ]] || die "$fq уже занят (сайт, магазин, git или галерея) – другое имя"
+    done
+    SITE_DIR=$APPS_DATA/$name; SITE_LINK=$APPS_ROOT/$name; SITE_NAME="Приложение $name"
+  fi
+  case ${1-} in
+    "")
+      for d in "$APPS_ROOT"/*/; do
+        [[ -L ${d%/} ]] || continue
+        printf '%-20s релиз %-18s https://%s.%s/\n' "$(basename "$d")" "$(basename "$(readlink -f "$d")")" "$(basename "$d")" "$(app_zone)"
+      done ;;
+    deploy)
+      local new=0; [[ -L $SITE_LINK ]] || new=1
+      install -d -m 755 "$SITE_DIR/releases"
+      cmd_site deploy "${3-}"
+      gallery_page
+      if [[ $new == 1 ]]; then
+        # Новый поддомен – в общий сертификат (Let's Encrypt или самоподписанный).
+        CERT_DOMAINS=$(cert_domains | paste -sd " " -)
+        site_cert_renew --now
+        reload_nginx
+      fi
+      say "https://$name.$(app_zone)/" ;;
+    rollback)
+      [[ -L $SITE_LINK ]] || die "Нет приложения $name"
+      cmd_site rollback
+      gallery_page ;;
+    del)
+      [[ -L $SITE_LINK || -d $SITE_DIR ]] || die "Нет приложения $name"
+      if [[ ${3-} != -y ]]; then
+        [[ -t 0 ]] || die "Без терминала удаление только с -y"
+        local ans=""; read -rp "Удалить приложение $name со всеми релизами? [y/N] " ans
+        [[ $ans =~ ^[yYдД]$ ]] || { echo "Отменено."; return 0; }
+      fi
+      rm -f -- "$SITE_LINK"; rm -rf -- "${SITE_DIR:?}"
+      gallery_page
+      say "Приложение $name удалено" ;;
+    *) die "vpnctl app [deploy ИМЯ КАТАЛОГ | rollback ИМЯ | del ИМЯ [-y]]" ;;
+  esac
+}
+
 # ---------- Forgejo ----------
 
 cmd_git() {
@@ -774,7 +828,7 @@ cmd_version() {
   echo "vpnkit: 3X-UI $XUI_VERSION (закреплена), панель сообщает: $(api GET server/status 2>/dev/null | jq -r '.appStats.version // .xray.version // "?"' | clean)"
 }
 
-usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; }
 
 key="${1-} ${2-}"; key=${key,,}
 case $key in
@@ -791,6 +845,7 @@ case $key in
   "firewall "*) shift; cmd_firewall "$@" ;;
   "site "*) shift; cmd_site "$@" ;;
   "git "*) shift; cmd_git "$@" ;;
+  "app "*) shift; cmd_app "$@" ;;
   "backup "*) shift; cmd_backup "$@" ;;
   "version "*) cmd_version ;;
   *) usage ;;

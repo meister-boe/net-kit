@@ -93,7 +93,7 @@ VPNKIT_ENV=${VPNKIT_ENV:-/etc/vpnkit/vpnkit.env}
 VPNKIT_KEYS=(PANEL_PORT PANEL_PATH PANEL_USER PANEL_PASS API_TOKEN PUBLIC_IP REALITY_SNI XRAY_PORT INBOUND_ID
   SUB_PORT SUB_PATH SITE_PORT ACME NGINX_DEFAULT_OFF XHTTP_ID XHTTP_PORT XHTTP_SNI XHTTP_PATH HY2_ID HY2_OBFS
   MTP_ID MTP_PORT MTP_SNI VLESS_ENC FIREWALL EXTRA_TCP EXTRA_UDP SITE_DOMAINS STORE_DOMAIN
-  GIT_DOMAIN GIT_PORT GIT_SSH_PORT)
+  GIT_DOMAIN GIT_PORT GIT_SSH_PORT APP_DOMAIN)
 VPNKIT_TLS=/etc/vpnkit/tls
 VPNKIT_LEGO=/etc/vpnkit/lego
 SITE_TLS=/etc/vpnkit/tls/site
@@ -108,8 +108,74 @@ FORGEJO_HOME=/var/lib/forgejo
 FORGEJO_CONF=/etc/forgejo/app.ini
 forgejo_cli() { (cd "$FORGEJO_HOME" && runuser -u forgejo -- "$OPT_FORGEJO/current/forgejo" --config "$FORGEJO_CONF" --work-path "$FORGEJO_HOME" "$@"); }
 
-cert_domains() { # домены общего сертификата: сайт, магазин, git
-  local d; for d in ${SITE_DOMAINS-} ${STORE_DOMAIN-} ${GIT_DOMAIN-}; do echo "$d"; done
+# Галерея веб-приложений: страница – на APP_DOMAIN (app.example.org), каждое приложение –
+# на своём поддомене ИМЯ.example.org: у него свои права (микрофон), хранилище, cookie и
+# service worker. $APPS_ROOT/ИМЯ – ссылка на текущий релиз из $APPS_DATA/ИМЯ/releases,
+# $APPS_GALLERY – страница галереи и копии иконок (с чужого поддомена их не пустил бы COEP).
+APPS_ROOT=/var/www/vpnkit-apps
+APPS_DATA=/var/www/vpnkit-apps-releases
+APPS_GALLERY=/var/www/vpnkit-apps-gallery
+app_zone() { echo "${APP_DOMAIN#*.}"; }
+app_names() { local d; for d in "$APPS_ROOT"/*; do [[ -L $d ]] && basename "$d"; done; return 0; }
+
+cert_domains() { # домены общего сертификата: сайт, магазин, git, галерея и её приложения
+  local d; for d in ${SITE_DOMAINS-} ${STORE_DOMAIN-} ${GIT_DOMAIN-} ${APP_DOMAIN-}; do echo "$d"; done
+  if [[ -n ${APP_DOMAIN-} ]]; then for d in $(app_names); do echo "$d.$(app_zone)"; done; fi
+  return 0
+}
+
+html_esc() { sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g'; }
+html_unesc() { sed 's/&lt;/</g; s/&gt;/>/g; s/&quot;/"/g; s/&#39;/'"'"'/g; s/&amp;/\&/g'; }
+
+# gallery_page – index.html галереи: карточка на каждое приложение. Название – name из
+# манифеста (manifest.webmanifest у PWA, index.manifest.json у Godot), иначе <title>, иначе
+# имя; иконка – последняя не-maskable из манифеста или index.icon.png. Всё, что пришло из
+# файлов приложения, экранируется.
+gallery_page() {
+  local n d m title icon cards="" zone; zone=$(app_zone)
+  install -d -m 755 "$APPS_GALLERY"
+  rm -rf -- "$APPS_GALLERY/icons.new"; install -d -m 755 "$APPS_GALLERY/icons.new"
+  for n in $(app_names); do
+    d=$APPS_ROOT/$n; title="" icon=""
+    for m in "$d/manifest.webmanifest" "$d/index.manifest.json"; do
+      [[ -f $m ]] || continue
+      title=$(jq -r '.name // .short_name // empty' "$m" 2>/dev/null || true)
+      icon=$(jq -r '[.icons[]? | select((.purpose // "any") | test("maskable") | not) | .src] | last // empty' "$m" 2>/dev/null || true)
+      break
+    done
+    [[ -n $title ]] || title=$(grep -o -m1 '<title>[^<]*' "$d/index.html" 2>/dev/null | sed 's/<title>//' | html_unesc || true)
+    [[ -n $title ]] || title=$n
+    icon=${icon#/}
+    [[ $icon =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\.(png|svg|webp|jpg)$ && -f $d/$icon ]] || icon=""
+    [[ -n $icon || ! -f $d/index.icon.png ]] || icon=index.icon.png
+    if [[ -n $icon ]]; then
+      install -m 644 "$d/$icon" "$APPS_GALLERY/icons.new/$n.${icon##*.}"; icon="icons/$n.${icon##*.}"
+    fi
+    title=$(printf '%s' "$title" | head -c 80 | html_esc)
+    cards+="<a class=\"card\" href=\"https://$n.$zone/\">${icon:+<img src=\"$icon\" alt=\"\">}<span>$title</span></a>
+"
+  done
+  [[ -n $cards ]] || cards='<p>Nothing here yet.</p>'
+  cat >"$APPS_GALLERY/index.html.new" <<HTML
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Apps</title>
+<style>
+body{margin:0;min-height:100vh;font:16px/1.5 system-ui,sans-serif;background:#111;color:#eee}
+main{max-width:56rem;margin:0 auto;padding:2rem 1rem}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(10rem,1fr));gap:1rem}
+.card{display:flex;flex-direction:column;align-items:center;gap:.6rem;padding:1.2rem;border-radius:.8rem;
+background:#1d1d1d;color:#eee;text-decoration:none;text-align:center}
+.card:hover{background:#262626}.card img{width:96px;height:96px;border-radius:1.2rem;object-fit:cover}
+</style></head>
+<body><main><h1>Apps</h1><div class="grid">
+$cards</div></main></body></html>
+HTML
+  rm -rf -- "$APPS_GALLERY/icons.old"
+  [[ ! -d $APPS_GALLERY/icons ]] || mv "$APPS_GALLERY/icons" "$APPS_GALLERY/icons.old"
+  mv "$APPS_GALLERY/icons.new" "$APPS_GALLERY/icons"; rm -rf -- "$APPS_GALLERY/icons.old"
+  chmod 644 "$APPS_GALLERY/index.html.new" && mv -f "$APPS_GALLERY/index.html.new" "$APPS_GALLERY/index.html"
 }
 
 # store_page КАТАЛОГ – index.html со ссылками на сборки каталога: *.apk (Android) и *.exe

@@ -7,6 +7,7 @@
 #                     [--site-domain example.org --site-domain www.example.org]
 #                     [--store-domain store.example.org]
 #                     [--git-domain git.example.org [--git-ssh-port 2222]]
+#                     [--app-domain app.example.org]
 #                     [--no-acme] [--offline-dir КАТАЛОГ]
 #
 # Подключения: VLESS+REALITY (TCP) и VLESS+XHTTP+REALITY за nginx на 443 по разным SNI,
@@ -62,7 +63,7 @@ XUI_ENVS=("XUI_DB_FOLDER=$XUI_HOME" "XUI_BIN_FOLDER=$XUI_HOME/bin" "XUI_LOG_FOLD
 
 # ---------- параметры ----------
 
-ARG_VLESS_ENC=no ARG_FIREWALL=no ARG_SITE_DOMAINS="" ARG_STORE_DOMAIN="" ARG_GIT_DOMAIN="" ARG_GIT_SSH_PORT="" ARG_IP="" ARG_SNI="" ARG_XHTTP_SNI="" ARG_MTP_SNI="www.cloudflare.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
+ARG_VLESS_ENC=no ARG_FIREWALL=no ARG_SITE_DOMAINS="" ARG_STORE_DOMAIN="" ARG_GIT_DOMAIN="" ARG_GIT_SSH_PORT="" ARG_APP_DOMAIN="" ARG_IP="" ARG_SNI="" ARG_XHTTP_SNI="" ARG_MTP_SNI="www.cloudflare.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
 while [[ $# -gt 0 ]]; do
   case $1 in
     --ip) ARG_IP=${2-}; shift 2 ;;
@@ -80,6 +81,9 @@ while [[ $# -gt 0 ]]; do
     --git-domain)
       [[ ${2-} =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ && ${2-} == *.* ]] || die "--git-domain: доменное имя в нижнем регистре"
       ARG_GIT_DOMAIN=$2; shift 2 ;;
+    --app-domain)
+      [[ ${2-} =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ && ${2-} == *.* ]] || die "--app-domain: доменное имя в нижнем регистре"
+      ARG_APP_DOMAIN=$2; shift 2 ;;
     --git-ssh-port)
       [[ ${2-} =~ ^[0-9]+$ ]] && ((${2} >= 1025 && ${2} <= 65535)) || die "--git-ssh-port: порт 1025–65535"
       ARG_GIT_SSH_PORT=$2; shift 2 ;;
@@ -192,7 +196,7 @@ uninstall() {
     cat "$tmp" >/etc/nginx/nginx.conf; rm -f "$tmp"
   fi
   rm -f "$NGINX_STREAM" "$NGINX_SITE"
-  rm -rf -- "$WWW" "$SITE_DIR" "$STORE_DIR" "$ACME_ROOT" /etc/nginx/vpnkit-site-headers.conf
+  rm -rf -- "$WWW" "$SITE_DIR" "$STORE_DIR" "$APPS_ROOT" "$APPS_DATA" "$APPS_GALLERY" "$ACME_ROOT" /etc/nginx/vpnkit-site-headers.conf
   if [[ $NGINX_DEFAULT_OFF == yes && -e /etc/nginx/sites-available/default && ! -e $NGINX_DEFAULT ]]; then
     ln -s /etc/nginx/sites-available/default "$NGINX_DEFAULT"
   fi
@@ -338,6 +342,8 @@ if [[ -n $ARG_SITE_DOMAINS ]]; then SITE_DOMAINS=$ARG_SITE_DOMAINS; fi
 SITE_DOMAINS=${SITE_DOMAINS-}
 if [[ -n $ARG_STORE_DOMAIN ]]; then STORE_DOMAIN=$ARG_STORE_DOMAIN; fi
 STORE_DOMAIN=${STORE_DOMAIN-}
+if [[ -n $ARG_APP_DOMAIN ]]; then APP_DOMAIN=$ARG_APP_DOMAIN; fi
+APP_DOMAIN=${APP_DOMAIN-}
 if [[ -n $ARG_GIT_DOMAIN ]]; then GIT_DOMAIN=$ARG_GIT_DOMAIN; fi
 GIT_DOMAIN=${GIT_DOMAIN-}
 if [[ -n $GIT_DOMAIN ]]; then
@@ -786,6 +792,11 @@ install -d -m 755 "$ACME_ROOT" "$SITE_DIR" "$SITE_DIR/releases" "$SITE_DIR/relea
 install -m 644 "$SRC"/share/www/* "$SITE_DIR/releases/default/"
 if [[ -d $WWW && ! -L $WWW ]]; then rm -rf -- "$WWW"; fi   # старая раскладка: каталог с заглушкой
 if [[ ! -L $WWW ]]; then ln -sfn "$SITE_DIR/releases/default" "$WWW.new" && mv -T "$WWW.new" "$WWW"; fi
+# Галерея приложений: страница собирается из уже выложенных приложений (vpnctl app deploy).
+if [[ -n $APP_DOMAIN ]]; then
+  install -d -m 755 "$APPS_ROOT" "$APPS_DATA" "$APPS_GALLERY"
+  gallery_page
+fi
 # Магазин: релиз default – страница «скоро», APK выкладывает vpnctl site --store deploy.
 if [[ -n $STORE_DOMAIN ]]; then
   install -d -m 755 "$STORE_DIR" "$STORE_DIR/releases" "$STORE_DIR/releases/default"
@@ -815,7 +826,7 @@ fi
 # Сертификат доменов сайта и магазина – общий: пока Let's Encrypt не выдал настоящий –
 # самоподписанный, чтобы конфиг nginx был валиден. Самоподписанный перевыпускается, если
 # появился новый домен; настоящий перевыпустит vpnctl cert renew (--force-cert-domains).
-site_server="" store_server="" git_server=""
+site_server="" store_server="" git_server="" app_server=""
 CERT_DOMAINS=$(cert_domains | paste -sd " " -)
 if [[ -n $CERT_DOMAINS ]]; then
   sans=$(openssl x509 -in "$SITE_TLS/fullchain.pem" -noout -ext subjectAltName 2>/dev/null || true)
@@ -855,6 +866,45 @@ server {
         add_header Cache-Control \"no-cache\" always;
         try_files \$uri =404;
     }
+}"
+fi
+if [[ -n $APP_DOMAIN ]]; then
+  # Галерея – на APP_DOMAIN; приложения – каждое на своём поддомене ИМЯ.зона одним server по
+  # регулярке: точные имена (www, store, git, app) nginx выбирает раньше регулярки. Заголовки
+  # и кэш – как у сайта (Godot), service worker и манифест PWA – без кэша.
+  zone_re=$(sed 's/\./\\./g' <<<"${APP_DOMAIN#*.}")
+  app_common="
+    listen 127.0.0.1:$SITE_PORT ssl proxy_protocol;
+    http2 on;
+    server_tokens off;
+    absolute_redirect off;
+    ssl_certificate $SITE_TLS/fullchain.pem;
+    ssl_certificate_key $SITE_TLS/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    set_real_ip_from 127.0.0.1;
+    real_ip_header proxy_protocol;
+    gzip on;
+    gzip_min_length 1024;
+    gzip_types application/wasm application/javascript text/css application/json application/manifest+json image/svg+xml application/octet-stream;
+    location / {
+        include /etc/nginx/vpnkit-site-headers.conf;
+        try_files \$uri \$uri/ =404;
+    }
+    location ~* \\.(html|js|json|webmanifest)\$ {
+        include /etc/nginx/vpnkit-site-headers.conf;
+        add_header Cache-Control \"no-cache\" always;
+        try_files \$uri =404;
+    }"
+  app_server="
+server {
+    server_name $APP_DOMAIN;
+    root $APPS_GALLERY;
+$app_common
+}
+server {
+    server_name \"~^(?<vpnkit_app>[a-z0-9][a-z0-9-]{0,30})\\.$zone_re\$\";
+    root $APPS_ROOT/\$vpnkit_app;
+$app_common
 }"
 fi
 if [[ -n $GIT_DOMAIN ]]; then
@@ -972,6 +1022,7 @@ server {
 $site_server
 $store_server
 $git_server
+$app_server
 NGX
 
 cat >"$NGINX_STREAM" <<NGX
