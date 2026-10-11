@@ -1,6 +1,6 @@
 IMAGE := vpnkit-test
 
-.PHONY: test test-systemd lint
+.PHONY: test test-systemd lint live
 
 # Сквозной тест в чистом Debian: установка, пользователи, трафик, копия.
 test:
@@ -16,8 +16,13 @@ test:
 test-systemd:
 	tests/systemd/run.sh
 
+# Настоящий сервер снаружи: трафик по ссылкам пользователя, подписка, сайты, vpnctl check.
+#   make live VPN_USER=имя VPNKIT_HOST=root@IP [VPNKIT_SSH="-i ключ"]
+live:
+	tests/live.sh "$(VPN_USER)" $(VPNKIT_HOST)
+
 # shellcheck локально или, если его нет, из официального Docker-образа. Падает только на
 # предупреждениях и ошибках: замечания info (SC2016 в bash -c '…' тестов и т. п.) – намеренные.
 SHELLCHECK := $(shell command -v shellcheck || echo docker run --rm -v $(CURDIR):/mnt:ro -w /mnt koalaman/shellcheck:stable)
 lint:
-	$(SHELLCHECK) -x -S warning install.sh bin/vpnctl lib/common.sh tests/docker/e2e.sh tests/systemd/run.sh tests/systemd/checks.sh tests/uninstall.sh tests/fetch-deps.sh tools/site-push.sh
+	$(SHELLCHECK) -x -S warning install.sh bin/vpnctl lib/common.sh tests/docker/e2e.sh tests/systemd/run.sh tests/systemd/checks.sh tests/uninstall.sh tests/fetch-deps.sh tools/site-push.sh tests/live.sh
