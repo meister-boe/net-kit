@@ -8,7 +8,7 @@ test:
 	# Docker Hub иногда рвёт соединение при проверке базового образа – до трёх попыток.
 	for i in 1 2 3; do docker build -q -t $(IMAGE) -f tests/docker/Dockerfile . && break; \
 	  [ $$i = 3 ] && exit 1; sleep 10; done
-	docker run --rm --add-host game.test:127.0.0.1 --add-host www.game.test:127.0.0.1 --add-host store.game.test:127.0.0.1 --add-host git.game.test:127.0.0.1 --add-host app.game.test:127.0.0.1 --add-host brick-racing.game.test:127.0.0.1 --add-host notes.game.test:127.0.0.1 \
+	docker run --rm --add-host game.test:127.0.0.1 --add-host www.game.test:127.0.0.1 --add-host store.game.test:127.0.0.1 --add-host git.game.test:127.0.0.1 --add-host app.game.test:127.0.0.1 --add-host brick-racing.game.test:127.0.0.1 --add-host notes.game.test:127.0.0.1 --add-host updates.game.test:127.0.0.1 \
 	  -v $(CURDIR)/tests/.cache:/cache:ro \
 	  -e VPNKIT_OFFLINE=/cache $(IMAGE)
 

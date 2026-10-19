@@ -22,7 +22,7 @@ done
 # пространства имён для ограничений юнита (ProtectSystem, PrivateTmp и т. п.).
 docker run -d --name "$NAME" --privileged --cgroupns=private \
   --tmpfs /run --tmpfs /run/lock --tmpfs /tmp \
-  --add-host game.test:127.0.0.1 --add-host www.game.test:127.0.0.1 --add-host store.game.test:127.0.0.1 --add-host git.game.test:127.0.0.1 --add-host app.game.test:127.0.0.1 --add-host brick-racing.game.test:127.0.0.1 --add-host notes.game.test:127.0.0.1 \
+  --add-host game.test:127.0.0.1 --add-host www.game.test:127.0.0.1 --add-host store.game.test:127.0.0.1 --add-host git.game.test:127.0.0.1 --add-host app.game.test:127.0.0.1 --add-host brick-racing.game.test:127.0.0.1 --add-host notes.game.test:127.0.0.1 --add-host updates.game.test:127.0.0.1 \
   -v "$ROOT/tests/.cache:/cache:ro" "$IMAGE" >/dev/null
 
 boot() {

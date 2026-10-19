@@ -22,8 +22,8 @@ field() { api_list | jq -r --arg e "$1" "map(select(.email == \$e))[0].$2"; }
 
 step "Установка"
 # Домены сайта для теста: в контейнере их «DNS» – /etc/hosts.
-grep -q game.test /etc/hosts || echo "127.0.0.1 game.test www.game.test store.game.test git.game.test app.game.test brick-racing.game.test notes.game.test" >>/etc/hosts
-inst --ip 127.0.0.1 --site-domain game.test --site-domain www.game.test --git-domain git.game.test --app-domain app.game.test
+grep -q game.test /etc/hosts || echo "127.0.0.1 game.test www.game.test store.game.test git.game.test app.game.test brick-racing.game.test notes.game.test updates.game.test" >>/etc/hosts
+inst --ip 127.0.0.1 --site-domain game.test --site-domain www.game.test --git-domain git.game.test --app-domain app.game.test --mask-domain updates.game.test
 expect "vpnctl в PATH" command -v vpnctl
 expect "3X-UI в /opt" test -x /opt/3x-ui/current/x-ui
 expect "панель работает от xui" pgrep -u xui -f '^/opt/3x-ui/current/x-ui'
@@ -76,7 +76,7 @@ expect "Telegram: 127.0.0.1:443 и FakeTLS-секрет на www.cloudflare.com"
   bash -c '[[ $0 == *server=127.0.0.1* && $0 == *port=443* && $0 == *secret=ee*$1* ]]' "$tglink" "$mtp_hex"
 expect "в подписке первым идёт XHTTP, затем Hysteria2, затем REALITY" bash -c 'curl -sk "$0" | base64 -d 2>/dev/null | grep -E "^(vless|hysteria2)://" | sed -E "s/^hysteria2:.*/hy2/; s/^vless:.*type=xhttp.*/xhttp/; s/^vless:.*type=tcp.*/tcp/" | head -3 | paste -sd, | grep -qx "xhttp,hy2,tcp"' "$sub"
 expect "подписка содержит и tg://" bash -c 'curl -sk "$0" | base64 -d 2>/dev/null | grep -q "^tg://"' "$sub"
-expect "в REALITY ключ, SNI и flow vision" bash -c '[[ $0 == *security=reality* && $0 == *pbk=* && $0 == *sni=addons.mozilla.org* && $0 == *flow=xtls-rprx-vision* ]]' "$link"
+expect "в REALITY ключ, SNI и flow vision" bash -c '[[ $0 == *security=reality* && $0 == *pbk=* && $0 == *sni=updates.game.test* && $0 == *flow=xtls-rprx-vision* ]]' "$link"
 expect "XHTTP: свой SNI, без flow" bash -c '[[ $0 == *sni=www.samsung.com* && $0 != *flow=xtls* && $0 == *@127.0.0.1:443?* ]]' "$xlink"
 expect "Hysteria2: salamander и закреплённый сертификат" bash -c '[[ $0 == *obfs=salamander* && $0 == *pinSHA256=* && $0 == *@127.0.0.1:443?* ]]' "$hlink"
 expect "лимит 5 ГБ" test "$(field alice totalGB)" = 5368709120
@@ -223,6 +223,21 @@ ssh-keygen -q -t ed25519 -N "" -f /tmp/fj_key
 expect "ключ SSH добавляется через API" bash -c "$(declare -f gc); gc -u \"boe:\$0\" -H 'Content-Type: application/json' -d \"\$(jq -nc --arg k \"\$(cat /tmp/fj_key.pub)\" '{title: \"t\", key: \$k}')\" https://git.game.test/api/v1/user/keys | jq -e '.id' >/dev/null" "$gpass"
 expect "git clone по SSH на 2222" bash -c 'GIT_SSH_COMMAND="ssh -i /tmp/fj_key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null" git clone -q ssh://forgejo@git.game.test:2222/boe/probe.git /tmp/gits && grep -qx brick /tmp/gits/README'
 expect "check видит Forgejo" bash -c 'vpnctl check | grep -q "Forgejo отвечает через nginx"'
+
+step "Маскировка REALITY под свой поддомен"
+reality_inb() { bash -c '. /opt/vpnkit/lib/common.sh; read_env "$VPNKIT_ENV" "${VPNKIT_KEYS[@]}"; api GET "inbounds/get/$INBOUND_ID"' |
+  jq -c '.streamSettings | if type == "string" then fromjson else . end | .realitySettings'; }
+site_port=$(sed -n 's/^SITE_PORT=//p' /etc/vpnkit/vpnkit.env)
+expect "MASK_DOMAIN и SNI REALITY сохранены" bash -c 'grep -qx MASK_DOMAIN=updates.game.test /etc/vpnkit/vpnkit.env && grep -qx REALITY_SNI=updates.game.test /etc/vpnkit/vpnkit.env'
+expect "stream: SNI поддомена – в Xray" grep -q 'updates.game.test vpnkit_reality;' /etc/nginx/vpnkit-stream.conf
+expect "цель REALITY – свой nginx на loopback с PROXY protocol" bash -c '[[ $(jq -r "[.target, .xver, .serverNames[0]] | map(tostring) | join(\" \")" <<<"$0") == "127.0.0.1:$1 1 updates.game.test" ]]' "$(reality_inb)" "$site_port"
+expect "не-клиент REALITY видит наш сертификат поддомена" eventually 10 bash -c 'echo | openssl s_client -connect 127.0.0.1:443 -servername updates.game.test 2>/dev/null | openssl x509 -noout -ext subjectAltName | grep -q "DNS:updates.game.test"'
+expect "и HTTP/2 с TLS 1.3, как у настоящего сайта" bash -c 'echo | openssl s_client -connect 127.0.0.1:443 -servername updates.game.test -tls1_3 -alpn h2 2>/dev/null | grep -q "ALPN protocol: h2"'
+expect "latest.json: сборка магазина со ссылкой и суммой" bash -c 'curl -sk --resolve updates.game.test:443:127.0.0.1 https://updates.game.test/latest.json |
+  jq -e ".builds[] | select(.product == \"brick-racing\" and .platform == \"android\") | select(.url | startswith(\"https://store.game.test/brick-racing/\")) | select(.sha256 | length == 64)" >/dev/null'
+expect "check видит маскировку" bash -c 'vpnctl check | grep -q "маскировка REALITY под свой updates.game.test"'
+expect "--sni вместе с --mask-domain отклоняется" bash -c '! /src/install.sh --sni a.example --mask-domain b.example 2>/dev/null'
+expect "поддомен маскировки не может быть доменом магазина" bash -c '! /src/install.sh ${VPNKIT_OFFLINE:+--offline-dir "$VPNKIT_OFFLINE"} --ip 127.0.0.1 --mask-domain store.game.test >/dev/null 2>&1 && grep -qx MASK_DOMAIN=updates.game.test /etc/vpnkit/vpnkit.env'
 
 step "Трафик по всем трём протоколам"
 client_pid=$(client "$link" 10808)

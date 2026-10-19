@@ -8,6 +8,7 @@
 #                     [--store-domain store.example.org]
 #                     [--git-domain git.example.org [--git-ssh-port 2222]]
 #                     [--app-domain app.example.org]
+#                     [--mask-domain updates.example.org]
 #                     [--no-acme] [--offline-dir КАТАЛОГ]
 #
 # Подключения: VLESS+REALITY (TCP) и VLESS+XHTTP+REALITY за nginx на 443 по разным SNI,
@@ -21,6 +22,11 @@
 # --git-domain ставит Forgejo (версия в versions.env): HTTP только на 127.0.0.1 за nginx
 # по SNI домена, встроенный SSH на --git-ssh-port, SQLite, регистрация закрыта, без
 # обращений наружу. Администратор – vpnctl git admin ИМЯ.
+#
+# --mask-domain маскирует REALITY (TCP) под свой поддомен вместо чужого сайта: SNI – этот
+# поддомен (DNS – на этот сервер), тем, кто не клиент, отвечает наш nginx с настоящим
+# сертификатом и «сервером обновлений» (latest.json по сборкам магазина). Нет несовпадения
+# SNI и IP, по которому DPI узнаёт REALITY с чужим SNI. Вернуть чужой сайт – --sni ДОМЕН.
 #   sudo ./install.sh --uninstall [--purge] [-y]
 #
 # --uninstall убирает службу, /opt/3x-ui, /opt/vpnkit и правило nginx, но оставляет
@@ -63,7 +69,7 @@ XUI_ENVS=("XUI_DB_FOLDER=$XUI_HOME" "XUI_BIN_FOLDER=$XUI_HOME/bin" "XUI_LOG_FOLD
 
 # ---------- параметры ----------
 
-ARG_VLESS_ENC=no ARG_FIREWALL=no ARG_SITE_DOMAINS="" ARG_STORE_DOMAIN="" ARG_GIT_DOMAIN="" ARG_GIT_SSH_PORT="" ARG_APP_DOMAIN="" ARG_IP="" ARG_SNI="" ARG_XHTTP_SNI="" ARG_MTP_SNI="www.cloudflare.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
+ARG_VLESS_ENC=no ARG_FIREWALL=no ARG_SITE_DOMAINS="" ARG_STORE_DOMAIN="" ARG_GIT_DOMAIN="" ARG_GIT_SSH_PORT="" ARG_APP_DOMAIN="" ARG_MASK_DOMAIN="" ARG_IP="" ARG_SNI="" ARG_XHTTP_SNI="" ARG_MTP_SNI="www.cloudflare.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
 while [[ $# -gt 0 ]]; do
   case $1 in
     --ip) ARG_IP=${2-}; shift 2 ;;
@@ -84,6 +90,9 @@ while [[ $# -gt 0 ]]; do
     --app-domain)
       [[ ${2-} =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ && ${2-} == *.* ]] || die "--app-domain: доменное имя в нижнем регистре"
       ARG_APP_DOMAIN=$2; shift 2 ;;
+    --mask-domain)
+      [[ ${2-} =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ && ${2-} == *.* ]] || die "--mask-domain: доменное имя в нижнем регистре"
+      ARG_MASK_DOMAIN=$2; shift 2 ;;
     --git-ssh-port)
       [[ ${2-} =~ ^[0-9]+$ ]] && ((${2} >= 1025 && ${2} <= 65535)) || die "--git-ssh-port: порт 1025–65535"
       ARG_GIT_SSH_PORT=$2; shift 2 ;;
@@ -92,13 +101,14 @@ while [[ $# -gt 0 ]]; do
     --uninstall) MODE=uninstall; shift ;;
     --purge) PURGE=yes; shift ;;
     -y) YES=yes; shift ;;
-    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
     *) die "Неизвестный параметр: $1 (см. --help)" ;;
   esac
 done
 [[ -z $ARG_SNI || $ARG_SNI =~ ^[A-Za-z0-9.-]{1,253}$ ]] || die "--sni: доменное имя, например addons.mozilla.org"
 [[ -z $ARG_XHTTP_SNI || $ARG_XHTTP_SNI =~ ^[A-Za-z0-9.-]{1,253}$ ]] || die "--xhttp-sni: доменное имя, например www.samsung.com"
 [[ $ARG_MTP_SNI =~ ^[A-Za-z0-9.-]{1,253}$ ]] || die "--mtproto-sni: доменное имя, например www.cloudflare.com"
+[[ -z $ARG_SNI || -z $ARG_MASK_DOMAIN ]] || die "--sni и --mask-domain задают одно и то же (SNI REALITY) – укажите что-то одно"
 
 [[ $EUID -eq 0 ]] || die "Запустите от root."
 command -v apt-get >/dev/null || die "Нужен Debian или Ubuntu (apt-get)."
@@ -196,7 +206,7 @@ uninstall() {
     cat "$tmp" >/etc/nginx/nginx.conf; rm -f "$tmp"
   fi
   rm -f "$NGINX_STREAM" "$NGINX_SITE"
-  rm -rf -- "$WWW" "$SITE_DIR" "$STORE_DIR" "$APPS_ROOT" "$APPS_DATA" "$APPS_GALLERY" "$ACME_ROOT" /etc/nginx/vpnkit-site-headers.conf
+  rm -rf -- "$WWW" "$SITE_DIR" "$STORE_DIR" "$APPS_ROOT" "$APPS_DATA" "$APPS_GALLERY" "$UPDATES_ROOT" "$ACME_ROOT" /etc/nginx/vpnkit-site-headers.conf
   if [[ $NGINX_DEFAULT_OFF == yes && -e /etc/nginx/sites-available/default && ! -e $NGINX_DEFAULT ]]; then
     ln -s /etc/nginx/sites-available/default "$NGINX_DEFAULT"
   fi
@@ -314,8 +324,11 @@ PANEL_USER=${PANEL_USER:-$(rand_alnum 12)}
 PANEL_PASS=${PANEL_PASS:-$(rand_alnum 28)}
 XRAY_PORT=${XRAY_PORT:-$(rand_port)}
 # SNI: явный флаг важнее сохранённого (так его меняют на работающем сервере), иначе –
-# сохранённый, иначе – значение по умолчанию вне списка рискованных у Xray.
-REALITY_SNI=${ARG_SNI:-${REALITY_SNI:-addons.mozilla.org}}
+# сохранённый, иначе – значение по умолчанию вне списка рискованных у Xray. Маскировка под
+# свой поддомен (--mask-domain) задаёт SNI сама; --sni её снимает.
+if [[ -n $ARG_MASK_DOMAIN ]]; then MASK_DOMAIN=$ARG_MASK_DOMAIN; elif [[ -n $ARG_SNI ]]; then MASK_DOMAIN=""; fi
+MASK_DOMAIN=${MASK_DOMAIN-}
+REALITY_SNI=${MASK_DOMAIN:-${ARG_SNI:-${REALITY_SNI:-addons.mozilla.org}}}
 SUB_PORT=${SUB_PORT:-$(rand_port)}
 SUB_PATH=${SUB_PATH:-$(rand_alnum 20)}
 SITE_PORT=${SITE_PORT:-$(rand_port)}
@@ -349,6 +362,11 @@ GIT_DOMAIN=${GIT_DOMAIN-}
 if [[ -n $GIT_DOMAIN ]]; then
   GIT_PORT=${GIT_PORT:-$(rand_port)}
   GIT_SSH_PORT=${ARG_GIT_SSH_PORT:-${GIT_SSH_PORT:-2222}}
+fi
+# Поддомен маскировки – только свой: SNI целиком уходит в Xray, сайтом он быть не может.
+# grep без -q: под pipefail ранний выход grep обрывал бы cert_domains (SIGPIPE) – совпадение терялось.
+if [[ -n $MASK_DOMAIN ]] && MASK_DOMAIN="" cert_domains | grep -xF "$MASK_DOMAIN" >/dev/null; then
+  die "--mask-domain $MASK_DOMAIN уже занят сайтом, магазином, git или галереей – нужен отдельный поддомен"
 fi
 NGINX_DEFAULT_OFF=${NGINX_DEFAULT_OFF:-no}
 if [[ -n $ARG_IP ]]; then
@@ -550,9 +568,10 @@ fi
 # ---------- защита от DPI ----------
 
 # Идемпотентно: на новых и на старых установках доводит подключения до нужного вида.
-# harden_inbound ID – защита REALITY; на XHTTP при VLESS_ENC=yes ещё и ML-KEM.
+# harden_inbound ID SNI [ЦЕЛЬ XVER] – защита REALITY и цель маскировки (по умолчанию SNI:443,
+# без PROXY protocol); на XHTTP при VLESS_ENC=yes ещё и ML-KEM.
 harden_inbound() {
-  local id=$1 sni=$2 inb new enc="null"
+  local id=$1 sni=$2 target=${3:-$2:443} xver=${4:-0} inb new enc="null"
   inb=$(api GET "inbounds/get/$id")
   if [[ $id == "$XHTTP_ID" && $VLESS_ENC == yes ]] &&
      [[ $(jq -r '(.settings | if type == "string" then fromjson else . end).decryption // "none"' <<<"$inb") == none ]]; then
@@ -560,17 +579,20 @@ harden_inbound() {
     [[ $enc != "" && $enc != null ]] || die "Панель не выдала ключи ML-KEM-768"
     warn "Включаю ML-KEM на XHTTP: пользователям, у кого он уже был, нужно обновить подписку"
   fi
-  new=$(jq -c --argjson enc "$enc" --arg sni "$sni" "$REALITY_HARDEN"'
+  new=$(jq -c --argjson enc "$enc" --arg sni "$sni" --arg target "$target" --argjson xver "$xver" "$REALITY_HARDEN"'
     def s(f): if type == "string" then (fromjson | f | tojson) else f end;
-    .streamSettings |= s(.realitySettings |= (harden | .serverNames = [$sni] | .target = ($sni + ":443")))
+    .streamSettings |= s(.realitySettings |= (harden | .serverNames = [$sni] | .target = $target | .xver = $xver))
     | if $enc != null then .settings |= s(.decryption = $enc.decryption | .encryption = $enc.encryption) else . end' <<<"$inb")
   if ! json_eq "$new" "$inb"; then
     api POST "inbounds/update/$id" "$new" >/dev/null
-    say "Подключение #$id: защита REALITY, цель $sni$( [[ $enc != null ]] && echo ", ML-KEM-768")"
-    if [[ -n $ARG_SNI$ARG_XHTTP_SNI ]]; then warn "Если SNI сменился – пользователям нужно обновить подписку"; fi
+    say "Подключение #$id: защита REALITY, SNI $sni, цель $target$( [[ $enc != null ]] && echo ", ML-KEM-768")"
+    if [[ -n $ARG_SNI$ARG_XHTTP_SNI$ARG_MASK_DOMAIN ]]; then warn "Если SNI сменился – пользователям нужно обновить подписку"; fi
   fi
 }
-harden_inbound "$INBOUND_ID" "$REALITY_SNI"
+# Маскировка под свой поддомен: не-клиентов REALITY отдаёт нашему nginx (сайт поддомена с
+# настоящим сертификатом) напрямую на loopback, адрес клиента – по PROXY protocol, как от stream.
+if [[ -n $MASK_DOMAIN ]]; then harden_inbound "$INBOUND_ID" "$REALITY_SNI" "127.0.0.1:$SITE_PORT" 1
+else harden_inbound "$INBOUND_ID" "$REALITY_SNI"; fi
 harden_inbound "$XHTTP_ID" "$XHTTP_SNI"
 
 # Закрепить сертификат в ссылках Hysteria2 (для самоподписанного) и перезапустить Xray.
@@ -811,6 +833,7 @@ if [[ -n $APP_DOMAIN ]]; then
   gallery_page
 fi
 if [[ -n $STORE_DOMAIN ]]; then store_page; fi
+if [[ -n $MASK_DOMAIN ]]; then updates_page; fi
 
 # Заголовки сайта: изоляция origin (нужна многопоточному Godot – SharedArrayBuffer) и
 # запрет угадывания типов. Отдельным файлом: add_header во вложенных location не наследуется.
@@ -833,7 +856,7 @@ fi
 # Сертификат доменов сайта и магазина – общий: пока Let's Encrypt не выдал настоящий –
 # самоподписанный, чтобы конфиг nginx был валиден. Самоподписанный перевыпускается, если
 # появился новый домен; настоящий перевыпустит vpnctl cert renew (--force-cert-domains).
-site_server="" store_server="" git_server="" app_server=""
+site_server="" store_server="" git_server="" app_server="" mask_server=""
 CERT_DOMAINS=$(cert_domains | paste -sd " " -)
 if [[ -n $CERT_DOMAINS ]]; then
   sans=$(openssl x509 -in "$SITE_TLS/fullchain.pem" -noout -ext subjectAltName 2>/dev/null || true)
@@ -976,6 +999,29 @@ server {
     }
 }"
 fi
+if [[ -n $MASK_DOMAIN ]]; then
+  # Поддомен маскировки REALITY: сюда приходят не через stream (SNI поддомена stream отдаёт
+  # Xray), а от самого Xray – те, кто не клиент REALITY (сканеры, проверки DPI). Ответ –
+  # настоящий сайт с настоящим сертификатом: «сервер обновлений» игры.
+  mask_server="
+server {
+    listen 127.0.0.1:$SITE_PORT ssl proxy_protocol;
+    http2 on;
+    server_name $MASK_DOMAIN;
+    server_tokens off;
+    ssl_certificate $SITE_TLS/fullchain.pem;
+    ssl_certificate_key $SITE_TLS/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    set_real_ip_from 127.0.0.1;
+    real_ip_header proxy_protocol;
+    root $UPDATES_ROOT;
+    location / {
+        add_header X-Content-Type-Options \"nosniff\" always;
+        add_header Cache-Control \"no-cache\" always;
+        try_files \$uri \$uri/ =404;
+    }
+}"
+fi
 
 cat >"$NGINX_SITE" <<NGX
 # vpnkit: сайт-приманка и подписка. Сюда приходят порт 80 напрямую и порт 443
@@ -1030,6 +1076,7 @@ $site_server
 $store_server
 $git_server
 $app_server
+$mask_server
 NGX
 
 cat >"$NGINX_STREAM" <<NGX

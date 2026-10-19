@@ -93,7 +93,7 @@ VPNKIT_ENV=${VPNKIT_ENV:-/etc/vpnkit/vpnkit.env}
 VPNKIT_KEYS=(PANEL_PORT PANEL_PATH PANEL_USER PANEL_PASS API_TOKEN PUBLIC_IP REALITY_SNI XRAY_PORT INBOUND_ID
   SUB_PORT SUB_PATH SITE_PORT ACME NGINX_DEFAULT_OFF XHTTP_ID XHTTP_PORT XHTTP_SNI XHTTP_PATH HY2_ID HY2_OBFS
   MTP_ID MTP_PORT MTP_SNI VLESS_ENC FIREWALL EXTRA_TCP EXTRA_UDP SITE_DOMAINS STORE_DOMAIN
-  GIT_DOMAIN GIT_PORT GIT_SSH_PORT APP_DOMAIN)
+  GIT_DOMAIN GIT_PORT GIT_SSH_PORT APP_DOMAIN MASK_DOMAIN)
 VPNKIT_TLS=/etc/vpnkit/tls
 VPNKIT_LEGO=/etc/vpnkit/lego
 SITE_TLS=/etc/vpnkit/tls/site
@@ -122,8 +122,13 @@ APPS_GALLERY=/var/www/vpnkit-apps-gallery
 app_zone() { echo "${APP_DOMAIN#*.}"; }
 app_names() { local d; for d in "$APPS_ROOT"/*; do [[ -L $d ]] && basename "$d"; done; return 0; }
 
-cert_domains() { # домены общего сертификата: сайт, магазин, git, галерея и её приложения
-  local d; for d in ${SITE_DOMAINS-} ${STORE_DOMAIN-} ${GIT_DOMAIN-} ${APP_DOMAIN-}; do echo "$d"; done
+# Маскировка REALITY под свой поддомен (MASK_DOMAIN, например updates.example.org): SNI
+# REALITY – он, а не чужой сайт; тем, кто не клиент, Xray показывает наш nginx с настоящим
+# сертификатом и «сервером обновлений» – $UPDATES_ROOT (latest.json по сборкам магазина).
+UPDATES_ROOT=/var/www/vpnkit-updates
+
+cert_domains() { # домены общего сертификата: сайт, магазин, git, галерея и её приложения, маскировка
+  local d; for d in ${SITE_DOMAINS-} ${STORE_DOMAIN-} ${GIT_DOMAIN-} ${APP_DOMAIN-} ${MASK_DOMAIN-}; do echo "$d"; done
   if [[ -n ${APP_DOMAIN-} ]]; then for d in $(app_names); do echo "$d.$(app_zone)"; done; fi
   return 0
 }
@@ -243,4 +248,35 @@ text-decoration:none;font-weight:600}
 $sections</main></body></html>
 HTML
   chmod 644 "$STORE_SITE/index.html.new" && mv -f "$STORE_SITE/index.html.new" "$STORE_SITE/index.html"
+  [[ -z ${MASK_DOMAIN-} ]] || updates_page
+}
+
+# updates_page – «сервер обновлений» на MASK_DOMAIN: latest.json с текущими сборками
+# магазина (имя, платформа, размер, SHA256, ссылка в магазин) и короткая index.html.
+# Содержимое настоящее – поддомен маскировки выглядит как обычная служба обновлений игры.
+updates_page() {
+  local p f n os items="[]"
+  install -d -m 755 "$UPDATES_ROOT"
+  if [[ -n ${STORE_DOMAIN-} ]]; then
+    for p in $(store_names); do
+      for f in "$STORE_SITE/$p"/*.apk "$STORE_SITE/$p"/*.exe; do
+        [[ -f $f ]] || continue
+        n=${f##*/}; [[ $n =~ ^[A-Za-z0-9._-]+$ ]] || continue
+        if [[ $n == *.apk ]]; then os=android; else os=windows; fi
+        items=$(jq -c --arg p "$p" --arg n "$n" --arg os "$os" --argjson size "$(stat -c %s "$f")" \
+          --arg sum "$(sha256sum "$f" | cut -d' ' -f1)" --arg url "https://$STORE_DOMAIN/$p/$n" \
+          --arg date "$(date -u -r "$f" +%FT%TZ)" \
+          '. + [{product: $p, platform: $os, file: $n, size: $size, sha256: $sum, url: $url, published: $date}]' <<<"$items")
+      done
+    done
+  fi
+  jq -n --argjson b "$items" --arg now "$(date -u +%FT%TZ)" '{updated: $now, builds: $b}' >"$UPDATES_ROOT/latest.json.new"
+  cat >"$UPDATES_ROOT/index.html.new" <<'HTML'
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Update service</title></head>
+<body><p>Update service. Current builds: <a href="latest.json">latest.json</a></p></body></html>
+HTML
+  chmod 644 "$UPDATES_ROOT/latest.json.new" "$UPDATES_ROOT/index.html.new"
+  mv -f "$UPDATES_ROOT/latest.json.new" "$UPDATES_ROOT/latest.json"
+  mv -f "$UPDATES_ROOT/index.html.new" "$UPDATES_ROOT/index.html"
 }
