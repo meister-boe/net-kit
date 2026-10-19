@@ -8,7 +8,7 @@
 #                     [--store-domain store.example.org]
 #                     [--git-domain git.example.org [--git-ssh-port 2222]]
 #                     [--app-domain app.example.org]
-#                     [--mask-domain updates.example.org]
+#                     [--mask-domain updates.example.org] [--fingerprint firefox]
 #                     [--no-acme] [--offline-dir КАТАЛОГ]
 #
 # Подключения: VLESS+REALITY (TCP) и VLESS+XHTTP+REALITY за nginx на 443 по разным SNI,
@@ -27,6 +27,10 @@
 # поддомен (DNS – на этот сервер), тем, кто не клиент, отвечает наш nginx с настоящим
 # сертификатом и «сервером обновлений» (latest.json по сборкам магазина). Нет несовпадения
 # SNI и IP, по которому DPI узнаёт REALITY с чужим SNI. Вернуть чужой сайт – --sni ДОМЕН.
+#
+# --fingerprint – отпечаток TLS клиента в ссылках REALITY (fp): firefox по умолчанию.
+# Отпечаток chrome (и chromium-подобные edge, ios, randomized) DPI в РФ узнаёт: после 3
+# соединений REALITY замирает, firefox и safari проходят (замер 2026-10-19).
 #   sudo ./install.sh --uninstall [--purge] [-y]
 #
 # --uninstall убирает службу, /opt/3x-ui, /opt/vpnkit и правило nginx, но оставляет
@@ -69,7 +73,7 @@ XUI_ENVS=("XUI_DB_FOLDER=$XUI_HOME" "XUI_BIN_FOLDER=$XUI_HOME/bin" "XUI_LOG_FOLD
 
 # ---------- параметры ----------
 
-ARG_VLESS_ENC=no ARG_FIREWALL=no ARG_SITE_DOMAINS="" ARG_STORE_DOMAIN="" ARG_GIT_DOMAIN="" ARG_GIT_SSH_PORT="" ARG_APP_DOMAIN="" ARG_MASK_DOMAIN="" ARG_IP="" ARG_SNI="" ARG_XHTTP_SNI="" ARG_MTP_SNI="www.cloudflare.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
+ARG_VLESS_ENC=no ARG_FIREWALL=no ARG_SITE_DOMAINS="" ARG_STORE_DOMAIN="" ARG_GIT_DOMAIN="" ARG_GIT_SSH_PORT="" ARG_APP_DOMAIN="" ARG_MASK_DOMAIN="" ARG_FP="" ARG_IP="" ARG_SNI="" ARG_XHTTP_SNI="" ARG_MTP_SNI="www.cloudflare.com" ARG_OFFLINE="" NO_ACME=no MODE=install PURGE=no YES=no
 while [[ $# -gt 0 ]]; do
   case $1 in
     --ip) ARG_IP=${2-}; shift 2 ;;
@@ -93,6 +97,9 @@ while [[ $# -gt 0 ]]; do
     --mask-domain)
       [[ ${2-} =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ && ${2-} == *.* ]] || die "--mask-domain: доменное имя в нижнем регистре"
       ARG_MASK_DOMAIN=$2; shift 2 ;;
+    --fingerprint)
+      [[ ${2-} =~ ^(firefox|safari|chrome|edge|ios|android|360|qq|random|randomized)$ ]] || die "--fingerprint: firefox, safari, chrome, edge, ios, android, 360, qq, random, randomized"
+      ARG_FP=$2; shift 2 ;;
     --git-ssh-port)
       [[ ${2-} =~ ^[0-9]+$ ]] && ((${2} >= 1025 && ${2} <= 65535)) || die "--git-ssh-port: порт 1025–65535"
       ARG_GIT_SSH_PORT=$2; shift 2 ;;
@@ -101,7 +108,7 @@ while [[ $# -gt 0 ]]; do
     --uninstall) MODE=uninstall; shift ;;
     --purge) PURGE=yes; shift ;;
     -y) YES=yes; shift ;;
-    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
     *) die "Неизвестный параметр: $1 (см. --help)" ;;
   esac
 done
@@ -329,6 +336,7 @@ XRAY_PORT=${XRAY_PORT:-$(rand_port)}
 if [[ -n $ARG_MASK_DOMAIN ]]; then MASK_DOMAIN=$ARG_MASK_DOMAIN; elif [[ -n $ARG_SNI ]]; then MASK_DOMAIN=""; fi
 MASK_DOMAIN=${MASK_DOMAIN-}
 REALITY_SNI=${MASK_DOMAIN:-${ARG_SNI:-${REALITY_SNI:-addons.mozilla.org}}}
+REALITY_FP=${ARG_FP:-${REALITY_FP:-firefox}}
 SUB_PORT=${SUB_PORT:-$(rand_port)}
 SUB_PATH=${SUB_PATH:-$(rand_alnum 20)}
 SITE_PORT=${SITE_PORT:-$(rand_port)}
@@ -501,7 +509,7 @@ else
       externalProxy: [{forceTls: "same", dest: $ip, port: 443, remark: ""}],
       realitySettings: {show: false, xver: 0, target: ($sni + ":443"), serverNames: [$sni],
         privateKey: $priv, shortIds: $sids,
-        settings: {publicKey: $pub, fingerprint: "chrome", spiderX: ""}}
+        settings: {publicKey: $pub, fingerprint: "firefox", spiderX: ""}}
     },
     sniffing: {enabled: true, destOverride: ["http", "tls", "quic"]}
   }')
@@ -529,7 +537,7 @@ else
       externalProxy: [{forceTls: "same", dest: $ip, port: 443, remark: ""}],
       realitySettings: {show: false, xver: 0, target: ($sni + ":443"), serverNames: [$sni],
         privateKey: $priv, shortIds: $sids,
-        settings: {publicKey: $pub, fingerprint: "chrome", spiderX: ""}}
+        settings: {publicKey: $pub, fingerprint: "firefox", spiderX: ""}}
     },
     sniffing: {enabled: true, destOverride: ["http", "tls", "quic"]}
   }')
@@ -568,8 +576,8 @@ fi
 # ---------- защита от DPI ----------
 
 # Идемпотентно: на новых и на старых установках доводит подключения до нужного вида.
-# harden_inbound ID SNI [ЦЕЛЬ XVER] – защита REALITY и цель маскировки (по умолчанию SNI:443,
-# без PROXY protocol); на XHTTP при VLESS_ENC=yes ещё и ML-KEM.
+# harden_inbound ID SNI [ЦЕЛЬ XVER] – защита REALITY, отпечаток клиента REALITY_FP в ссылках и
+# цель маскировки (по умолчанию SNI:443, без PROXY protocol); на XHTTP при VLESS_ENC=yes ещё и ML-KEM.
 harden_inbound() {
   local id=$1 sni=$2 target=${3:-$2:443} xver=${4:-0} inb new enc="null"
   inb=$(api GET "inbounds/get/$id")
@@ -579,14 +587,14 @@ harden_inbound() {
     [[ $enc != "" && $enc != null ]] || die "Панель не выдала ключи ML-KEM-768"
     warn "Включаю ML-KEM на XHTTP: пользователям, у кого он уже был, нужно обновить подписку"
   fi
-  new=$(jq -c --argjson enc "$enc" --arg sni "$sni" --arg target "$target" --argjson xver "$xver" "$REALITY_HARDEN"'
+  new=$(jq -c --argjson enc "$enc" --arg sni "$sni" --arg target "$target" --argjson xver "$xver" --arg fp "$REALITY_FP" "$REALITY_HARDEN"'
     def s(f): if type == "string" then (fromjson | f | tojson) else f end;
-    .streamSettings |= s(.realitySettings |= (harden | .serverNames = [$sni] | .target = $target | .xver = $xver))
+    .streamSettings |= s(.realitySettings |= (harden | .serverNames = [$sni] | .target = $target | .xver = $xver | .settings.fingerprint = $fp))
     | if $enc != null then .settings |= s(.decryption = $enc.decryption | .encryption = $enc.encryption) else . end' <<<"$inb")
   if ! json_eq "$new" "$inb"; then
     api POST "inbounds/update/$id" "$new" >/dev/null
-    say "Подключение #$id: защита REALITY, SNI $sni, цель $target$( [[ $enc != null ]] && echo ", ML-KEM-768")"
-    if [[ -n $ARG_SNI$ARG_XHTTP_SNI$ARG_MASK_DOMAIN ]]; then warn "Если SNI сменился – пользователям нужно обновить подписку"; fi
+    say "Подключение #$id: защита REALITY, SNI $sni, цель $target, отпечаток $REALITY_FP$( [[ $enc != null ]] && echo ", ML-KEM-768")"
+    if [[ -n $ARG_SNI$ARG_XHTTP_SNI$ARG_MASK_DOMAIN$ARG_FP ]] || [[ $(jq -r '(.streamSettings | if type == "string" then fromjson else . end).realitySettings.settings.fingerprint' <<<"$inb") != "$REALITY_FP" ]]; then warn "Если SNI или отпечаток сменились – пользователям нужно обновить подписку"; fi
   fi
 }
 # Маскировка под свой поддомен: не-клиентов REALITY отдаёт нашему nginx (сайт поддомена с

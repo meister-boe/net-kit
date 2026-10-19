@@ -76,8 +76,8 @@ expect "Telegram: 127.0.0.1:443 и FakeTLS-секрет на www.cloudflare.com"
   bash -c '[[ $0 == *server=127.0.0.1* && $0 == *port=443* && $0 == *secret=ee*$1* ]]' "$tglink" "$mtp_hex"
 expect "в подписке первым идёт XHTTP, затем Hysteria2, затем REALITY" bash -c 'curl -sk "$0" | base64 -d 2>/dev/null | grep -E "^(vless|hysteria2)://" | sed -E "s/^hysteria2:.*/hy2/; s/^vless:.*type=xhttp.*/xhttp/; s/^vless:.*type=tcp.*/tcp/" | head -3 | paste -sd, | grep -qx "xhttp,hy2,tcp"' "$sub"
 expect "подписка содержит и tg://" bash -c 'curl -sk "$0" | base64 -d 2>/dev/null | grep -q "^tg://"' "$sub"
-expect "в REALITY ключ, SNI и flow vision" bash -c '[[ $0 == *security=reality* && $0 == *pbk=* && $0 == *sni=updates.game.test* && $0 == *flow=xtls-rprx-vision* ]]' "$link"
-expect "XHTTP: свой SNI, без flow" bash -c '[[ $0 == *sni=www.samsung.com* && $0 != *flow=xtls* && $0 == *@127.0.0.1:443?* ]]' "$xlink"
+expect "в REALITY ключ, SNI и flow vision" bash -c '[[ $0 == *security=reality* && $0 == *pbk=* && $0 == *sni=updates.game.test* && $0 == *fp=firefox* && $0 == *flow=xtls-rprx-vision* ]]' "$link"
+expect "XHTTP: свой SNI, без flow" bash -c '[[ $0 == *sni=www.samsung.com* && $0 == *fp=firefox* && $0 != *flow=xtls* && $0 == *@127.0.0.1:443?* ]]' "$xlink"
 expect "Hysteria2: salamander и закреплённый сертификат" bash -c '[[ $0 == *obfs=salamander* && $0 == *pinSHA256=* && $0 == *@127.0.0.1:443?* ]]' "$hlink"
 expect "лимит 5 ГБ" test "$(field alice totalGB)" = 5368709120
 expect "2 устройства" test "$(field alice limitIp)" = 2
@@ -236,6 +236,7 @@ expect "и HTTP/2 с TLS 1.3, как у настоящего сайта" bash -c
 expect "latest.json: сборка магазина со ссылкой и суммой" bash -c 'curl -sk --resolve updates.game.test:443:127.0.0.1 https://updates.game.test/latest.json |
   jq -e ".builds[] | select(.product == \"brick-racing\" and .platform == \"android\") | select(.url | startswith(\"https://store.game.test/brick-racing/\")) | select(.sha256 | length == 64)" >/dev/null'
 expect "check видит маскировку" bash -c 'vpnctl check | grep -q "маскировка REALITY под свой updates.game.test"'
+expect "неизвестный отпечаток отклоняется" bash -c '! /src/install.sh --fingerprint netscape 2>/dev/null'
 expect "--sni вместе с --mask-domain отклоняется" bash -c '! /src/install.sh --sni a.example --mask-domain b.example 2>/dev/null'
 expect "поддомен маскировки не может быть доменом магазина" bash -c '! /src/install.sh ${VPNKIT_OFFLINE:+--offline-dir "$VPNKIT_OFFLINE"} --ip 127.0.0.1 --mask-domain store.game.test >/dev/null 2>&1 && grep -qx MASK_DOMAIN=updates.game.test /etc/vpnkit/vpnkit.env'
 
